@@ -27,14 +27,30 @@
     });
   }
 
+  // Sends the signed-in session token so the server can scope Pulse AI
+  // memory to this user.
+  var sessionToken = function () {
+    try {
+      if (window.S && window.S.token) return window.S.token;
+      var saved = JSON.parse(localStorage.getItem("cp_v2") || "null");
+      return (saved && saved.token) || null;
+    } catch (_) { return null; }
+  };
+  function authHeaders(extra) {
+    var h = extra || {};
+    var t = sessionToken();
+    if (t) h.Authorization = "Bearer " + t;
+    return h;
+  }
+
   function post(path, body) {
     return fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body || {})
     }).then(parse);
   }
-  function get(path) { return fetch(path).then(parse); }
+  function get(path) { return fetch(path, { headers: authHeaders() }).then(parse); }
 
   PA.post = post;
   PA.get = get;
@@ -63,7 +79,7 @@
   api.memoryGet = function () { return get("/api/pulse-ai/memory"); };
   api.memoryPost = function (rule) { return post("/api/pulse-ai/memory", { rule: rule }); };
   api.memoryDelete = function () {
-    return fetch("/api/pulse-ai/memory", { method: "DELETE" })
+    return fetch("/api/pulse-ai/memory", { method: "DELETE", headers: authHeaders() })
       .then(function (r) { return r.json().catch(function () { return {}; }); });
   };
 
