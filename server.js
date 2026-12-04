@@ -329,6 +329,10 @@ const oauth2Client = GOOGLE_CLIENT_ID
 
 // Supabase client — shared module, also used by routes/push.js
 const { supabase, handleAuthError, isUpstreamAuthError } = require("./config/supabase");
+const { getAuthedUser } = require("./lib/requestAuth");
+const aiQuota = require("./services/aiQuota");
+const { safeFetchImage } = require("./lib/safeImageFetch");
+const { createPulseMemoryStore } = require("./services/pulseMemory");
 
 // ── AUTH ────────────────────────────────────────────────────────────────────
 app.post("/api/auth/signup", async (req, res) => {
@@ -1562,16 +1566,23 @@ app.get("/api/events", async (req, res) => {
 });
 
 // ── IMAGE HELPERS ───────────────────────────────────────────────────────────
+// Only public http(s) image URLs are proxied: private/internal addresses,
+// non-image responses and bodies over the size cap are refused
+// (see lib/safeImageFetch.js).
 app.get("/api/image-proxy", async (req, res) => {
   const { url } = req.query;
-  if (!url) return res.status(400).send("url required");
+  if (!url || typeof url !== "string") return res.status(400).send("url required");
   try {
-    const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" } });
-    if (!r.ok) return res.status(502).send("Failed to fetch image");
-    res.set("Content-Type", r.headers.get("content-type") || "image/jpeg");
+    const { buffer, contentType } = await safeFetchImage(url);
+    res.set("Content-Type", contentType);
     res.set("Cache-Control", "public, max-age=86400");
-    res.send(await r.buffer());
-  } catch (e) { res.status(500).send("Proxy error"); }
+    res.set("X-Content-Type-Options", "nosniff");
+    res.send(buffer);
+  } catch (e) {
+    const status = e && e.status ? e.status : 502;
+    if (status >= 500) console.warn("[image-proxy]", String(e && e.message).slice(0, 160));
+    res.status(status).send(status >= 500 ? "Proxy error" : String(e.message || "Bad request"));
+  }
 });
 
 app.get("/api/sports-image", async (req, res) => {
@@ -1941,7 +1952,6 @@ app.post("/api/user-schedule", async (req, res) => {
 });
 
 // ── PULSE AI — Intelligent Creator Creative Partner, Strategist & Memory Engine ──
-const PULSE_MEMORY_FILE = path.join(__dirname, "data", "pulse_memory.json");
 
 const DEFAULT_PULSE_MEMORY = {
   characterTraits: [
@@ -1975,28 +1985,9 @@ const DEFAULT_PULSE_MEMORY = {
   updatedAt: new Date().toISOString()
 };
 
-function getPulseAiMemory() {
-  try {
-    if (fs.existsSync(PULSE_MEMORY_FILE)) {
-      const raw = fs.readFileSync(PULSE_MEMORY_FILE, "utf8");
-      return { ...DEFAULT_PULSE_MEMORY, ...JSON.parse(raw) };
-    }
-  } catch (e) {
-    console.warn("[pulse-ai] memory read error:", e.message);
-  }
-  return { ...DEFAULT_PULSE_MEMORY };
-}
-
-function savePulseAiMemory(mem) {
-  try {
-    const dir = path.dirname(PULSE_MEMORY_FILE);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    mem.updatedAt = new Date().toISOString();
-    fs.writeFileSync(PULSE_MEMORY_FILE, JSON.stringify(mem, null, 2), "utf8");
-  } catch (e) {
-    console.warn("[pulse-ai] memory save error:", e.message);
-  }
-}
+// Per-user memory (services/pulseMemory.js). The old shared
+// data/pulse_memory.json file is no longer read or written.
+const pulseMemory = createPulseMemoryStore(supabase, DEFAULT_PULSE_MEMORY);
 
 function updatePulseAiMemoryFromTurn(userText, memory) {
   if (!userText || typeof userText !== "string") return memory;
@@ -2058,9 +2049,7 @@ function updatePulseAiMemoryFromTurn(userText, memory) {
     }
   });
 
-  if (modified) {
-    savePulseAiMemory(memory);
-  }
+  memory._modified = memory._modified || modified;
   return memory;
 }
 
@@ -2274,9 +2263,21 @@ async function handlePulseAi(req, res) {
   const { messages, message, prompt, action = "chat", context = {} } = req.body || {};
   const userText = message || prompt || (Array.isArray(messages) && messages.filter(m => m && m.role === "user").slice(-1)[0]?.content) || "Help me brainstorm content for my niche.";
 
-  // 1. Fetch & update creator memory
-  let memory = getPulseAiMemory();
+  // 1. Fetch & update THIS user's creator memory. Signed-out requests get the
+  //    defaults and nothing is persisted.
+  const pulseUser = await getAuthedUser(supabase, req);
+
+  // Daily limit, checked on the server against the verified account (or the
+  // connecting IP when signed out). Browser headers can't reset it.
+  const quota = await aiQuota.consume({ supabase, req, user: pulseUser, feature: aiQuota.featureForAction(action) });
+  aiQuota.setQuotaHeaders(res, quota);
+  if (!quota.allowed) return res.status(429).json(aiQuota.limitReachedBody(quota));
+
+  let memory = pulseUser ? await pulseMemory.get(pulseUser.id) : pulseMemory.fresh();
   memory = updatePulseAiMemoryFromTurn(userText, memory);
+  const memoryChanged = !!memory._modified;
+  delete memory._modified;
+  if (pulseUser && memoryChanged) memory = await pulseMemory.save(pulseUser.id, memory);
 
   // 2. Detect if live web / sports data is needed
   const lowerPrompt = String(userText).toLowerCase();
@@ -2335,7 +2336,7 @@ async function handlePulseAi(req, res) {
           const data = await response.json();
           const content = data.choices?.[0]?.message?.content;
           if (content) {
-            return res.json({ text: content, action, model, success: true, memory, liveItems });
+            return res.json({ text: content, action, model, success: true, memory, liveItems, usage: aiQuota.publicUsage(quota) });
           }
         }
       } catch (err) {
@@ -2346,34 +2347,36 @@ async function handlePulseAi(req, res) {
 
   // Resilient fallback engine
   const fallback = generatePulseAiFallback(action, context, userText, liveItems);
-  return res.json({ text: fallback, action, model: "pulse-ai-engine", success: true, memory, liveItems });
+  return res.json({ text: fallback, action, model: "pulse-ai-engine", success: true, memory, liveItems, usage: aiQuota.publicUsage(quota) });
 }
 
 // ── PULSE AI ENDPOINTS ──────────────────────────────────────────────────────
 app.post("/api/pulse-ai", handlePulseAi);
 
 // ── PULSE AI CREATOR MEMORY ENDPOINTS ───────────────────────────────────────
-app.get("/api/pulse-ai/memory", (_req, res) => {
-  res.json({ success: true, memory: getPulseAiMemory() });
+async function requirePulseUser(req, res) {
+  const user = await getAuthedUser(supabase, req);
+  if (!user) { res.status(401).json({ success: false, error: "Sign in to use Pulse AI memory." }); return null; }
+  return user;
+}
+
+app.get("/api/pulse-ai/memory", async (req, res) => {
+  const user = await requirePulseUser(req, res); if (!user) return;
+  res.json({ success: true, memory: await pulseMemory.get(user.id) });
 });
 
-app.post("/api/pulse-ai/memory", (req, res) => {
+app.post("/api/pulse-ai/memory", async (req, res) => {
+  const user = await requirePulseUser(req, res); if (!user) return;
   const { rule, like, dislike, topic, trait } = req.body || {};
-  let mem = getPulseAiMemory();
-  if (rule && !mem.customRules.includes(rule)) mem.customRules.push(String(rule).trim());
-  if (like && !mem.likes.includes(like)) mem.likes.push(String(like).trim());
-  if (dislike && !mem.dislikes.includes(dislike)) mem.dislikes.push(String(dislike).trim());
-  if (topic && !mem.keyTopics.includes(topic)) mem.keyTopics.push(String(topic).trim());
-  if (trait && !mem.characterTraits.includes(trait)) mem.characterTraits.push(String(trait).trim());
-  savePulseAiMemory(mem);
-  res.json({ success: true, memory: mem });
+  const mem = await pulseMemory.get(user.id);
+  const add = (key, v) => { if (typeof v === "string" && v.trim() && !mem[key].includes(v.trim())) mem[key].push(v.trim()); };
+  add("customRules", rule); add("likes", like); add("dislikes", dislike); add("keyTopics", topic); add("characterTraits", trait);
+  res.json({ success: true, memory: await pulseMemory.save(user.id, mem) });
 });
 
-app.delete("/api/pulse-ai/memory", (_req, res) => {
-  try {
-    if (fs.existsSync(PULSE_MEMORY_FILE)) fs.unlinkSync(PULSE_MEMORY_FILE);
-  } catch (_) {}
-  res.json({ success: true, memory: getPulseAiMemory() });
+app.delete("/api/pulse-ai/memory", async (req, res) => {
+  const user = await requirePulseUser(req, res); if (!user) return;
+  res.json({ success: true, memory: await pulseMemory.reset(user.id) });
 });
 
 app.get("/api/pulse-ai/live-sources", (_req, res) => {
@@ -2424,8 +2427,9 @@ app.get("/api/pulse-ai/live-news", async (req, res) => {
 
 // ── BACKWARD-COMPATIBLE COACH ENDPOINT ──────────────────────────────────────
 app.post("/api/coach", async (req, res) => {
-  const { handle, platform, niche, recentMetrics, question } = req.body || {};
+  const { handle, platform, niche, recentMetrics, question, token } = req.body || {};
   req.body = {
+    token, // keep a body token so the Coach limit counts the signed-in account
     action: "coach",
     context: { handle, platform, niche, recentMetrics },
     message: question || "Give me a weekly audit — 3 things working, 3 to fix, 3 experiments to try."
@@ -3227,9 +3231,14 @@ app.get("/api/legal/privacy", (_req, res) => {
   });
 });
 
+// Both account endpoints act ONLY on the user proven by the access token.
+// A userId in the request body is ignored, so nobody can export or wipe
+// another person's data by sending their id.
 app.post("/api/account/export", async (req, res) => {
-  const { userId } = req.body || {};
-  if (!userId) return res.status(400).json({ error: "userId required" });
+  if (!supabase) return res.status(503).json({ error: "Database not configured" });
+  const user = await getAuthedUser(supabase, req);
+  if (!user) return res.status(401).json({ error: "Sign in again to export your data." });
+  const userId = user.id;
   const out = { exportedAt: new Date().toISOString(), userId };
   if (supabase) {
     try {
@@ -3245,14 +3254,19 @@ app.post("/api/account/export", async (req, res) => {
 });
 
 app.post("/api/account/reset", async (req, res) => {
-  const { userId } = req.body || {};
-  if (!userId) return res.status(400).json({ error: "userId required" });
-  if (supabase) {
-    try {
-      await supabase.from("saved_posts").delete().eq("user_id", userId);
-      await supabase.from("user_schedule").delete().eq("user_id", userId);
-    } catch (e) { return res.status(500).json({ error: e.message }); }
-  }
+  if (!supabase) return res.status(503).json({ error: "Database not configured" });
+  const user = await getAuthedUser(supabase, req);
+  if (!user) return res.status(401).json({ error: "Sign in again to reset your data." });
+  const userId = user.id;
+  try {
+    const results = await Promise.all([
+      supabase.from("saved_posts").delete().eq("user_id", userId),
+      supabase.from("user_schedule").delete().eq("user_id", userId),
+    ]);
+    const failed = results.find(r => r && r.error);
+    if (failed) return res.status(500).json({ error: failed.error.message });
+    await pulseMemory.reset(userId);
+  } catch (e) { return res.status(500).json({ error: e.message }); }
   res.json({ ok: true });
 });
 

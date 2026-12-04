@@ -626,12 +626,32 @@ else if (kind === "terms" || kind === "privacy" || kind === "cookies" || kind ==
 
   window.cpOpen = openModal;
 
+  // Account actions are authorised by the signed-in session token; the server
+  // ignores any user id in the body.
+  // core.js keeps the session in a module-level S (not on window), so fall back
+  // to the persisted session it writes to localStorage.
+  const sessionToken = function () {
+    try {
+      if (window.S && window.S.token) return window.S.token;
+      var saved = JSON.parse(localStorage.getItem("cp_v2") || "null");
+      return (saved && saved.token) || null;
+    } catch (_) { return null; }
+  };
+  const accountHeaders = () => {
+    const h = { "Content-Type": "application/json" };
+    const t = sessionToken();
+    if (t) h.Authorization = "Bearer " + t;
+    return h;
+  };
+
   window.cpExport = async () => {
     try {
       const local = { saved: window.S?.saved || [], schedule: window.S?.userSchedule || [], user: window.S?.user, connections: window.S?.connections };
       let remote = {};
       try {
-        remote = await _fetch("/api/account/export", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ userId: uid() })}).then(r=>r.json());
+        const res = await _fetch("/api/account/export", { method:"POST", headers: accountHeaders(), body: "{}" });
+        if (res.status === 401) { modalNote("Sign in again to export your account data.", "err"); return; }
+        remote = await res.json();
       } catch(_) {}
       const blob = new Blob([JSON.stringify({ ...local, ...remote, exportedAt: new Date().toISOString() }, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
@@ -644,7 +664,8 @@ else if (kind === "terms" || kind === "privacy" || kind === "cookies" || kind ==
   window.cpReset = async () => {
     if (!confirm("Wipe all saved posts, schedule, and connections on this account? Cannot be undone.")) return;
     try {
-      await _fetch("/api/account/reset", { method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({ userId: uid() })});
+      const res = await _fetch("/api/account/reset", { method:"POST", headers: accountHeaders(), body: "{}" });
+      if (!res.ok) { modalNote(res.status === 401 ? "Sign in again to reset your data." : "Reset failed — try again.", "err"); return; }
       window.S.saved = []; window.S.userSchedule = []; window.S.connections = {};
       if (window.saveSession) window.saveSession();
       if (window.render) window.render();
