@@ -330,6 +330,7 @@ const oauth2Client = GOOGLE_CLIENT_ID
 // Supabase client — shared module, also used by routes/push.js
 const { supabase, handleAuthError, isUpstreamAuthError } = require("./config/supabase");
 const { getAuthedUser } = require("./lib/requestAuth");
+const aiQuota = require("./services/aiQuota");
 const { safeFetchImage } = require("./lib/safeImageFetch");
 const { createPulseMemoryStore } = require("./services/pulseMemory");
 
@@ -2265,6 +2266,13 @@ async function handlePulseAi(req, res) {
   // 1. Fetch & update THIS user's creator memory. Signed-out requests get the
   //    defaults and nothing is persisted.
   const pulseUser = await getAuthedUser(supabase, req);
+
+  // Daily limit, checked on the server against the verified account (or the
+  // connecting IP when signed out). Browser headers can't reset it.
+  const quota = await aiQuota.consume({ supabase, req, user: pulseUser, feature: aiQuota.featureForAction(action) });
+  aiQuota.setQuotaHeaders(res, quota);
+  if (!quota.allowed) return res.status(429).json(aiQuota.limitReachedBody(quota));
+
   let memory = pulseUser ? await pulseMemory.get(pulseUser.id) : pulseMemory.fresh();
   memory = updatePulseAiMemoryFromTurn(userText, memory);
   const memoryChanged = !!memory._modified;
@@ -2328,7 +2336,7 @@ async function handlePulseAi(req, res) {
           const data = await response.json();
           const content = data.choices?.[0]?.message?.content;
           if (content) {
-            return res.json({ text: content, action, model, success: true, memory, liveItems });
+            return res.json({ text: content, action, model, success: true, memory, liveItems, usage: aiQuota.publicUsage(quota) });
           }
         }
       } catch (err) {
@@ -2339,7 +2347,7 @@ async function handlePulseAi(req, res) {
 
   // Resilient fallback engine
   const fallback = generatePulseAiFallback(action, context, userText, liveItems);
-  return res.json({ text: fallback, action, model: "pulse-ai-engine", success: true, memory, liveItems });
+  return res.json({ text: fallback, action, model: "pulse-ai-engine", success: true, memory, liveItems, usage: aiQuota.publicUsage(quota) });
 }
 
 // ── PULSE AI ENDPOINTS ──────────────────────────────────────────────────────
@@ -2419,8 +2427,9 @@ app.get("/api/pulse-ai/live-news", async (req, res) => {
 
 // ── BACKWARD-COMPATIBLE COACH ENDPOINT ──────────────────────────────────────
 app.post("/api/coach", async (req, res) => {
-  const { handle, platform, niche, recentMetrics, question } = req.body || {};
+  const { handle, platform, niche, recentMetrics, question, token } = req.body || {};
   req.body = {
+    token, // keep a body token so the Coach limit counts the signed-in account
     action: "coach",
     context: { handle, platform, niche, recentMetrics },
     message: question || "Give me a weekly audit — 3 things working, 3 to fix, 3 experiments to try."

@@ -19,8 +19,10 @@
   function parse(r) {
     return r.json().catch(function () { return {}; }).then(function (j) {
       if (!r.ok) {
-        var e = new Error((j && j.error) || ("HTTP " + r.status));
+        var e = new Error((j && (j.message || j.error)) || ("HTTP " + r.status));
         e.status = r.status;
+        e.code = j && j.error;
+        e.data = j;
         throw e;
       }
       return j;
