@@ -150,7 +150,20 @@
       P.messages.push(assistantMsg);
       s.coachAnswer = assistantMsg.content;
       PA.saveThreads(s);
-    }).catch(function () {
+    }).catch(function (err) {
+      // Daily limit reached: show the server's message as a reply instead of
+      // a generic error, so people know when they can come back.
+      if (err && err.status === 429 && err.code === "DAILY_LIMIT_REACHED") {
+        P.messages.push({
+          id: PA.rid("msg"), role: "assistant",
+          content: err.message,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+          action: actionType || "chat", model: "pulse-ai-limit", limitReached: true
+        });
+        PA.saveThreads(s);
+        toast("Daily limit reached");
+        return;
+      }
       try {
         s.errors.pulseAi = "Plus AI is temporarily unavailable. Check your connection or try again.";
         s.errors.coach = s.errors.pulseAi;
