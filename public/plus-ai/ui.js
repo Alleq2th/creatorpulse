@@ -1,10 +1,14 @@
 /* CreatorPulse — Plus AI · ui.js
- * The sheet, its drawers, and the repaint hook.
+ * Full-screen, ChatGPT-style Plus AI: a slim top bar, one centred
+ * conversation column, a single pill input bar, and a side menu that lists
+ * every saved chat on its own row (grouped Today / Yesterday / Previous 7
+ * days / Older).
  *
  * Repaint goes through window.render() when it is available so Plus AI stays
  * inside the app's single render pipeline; otherwise it re-renders only the
  * floating-coach host. Either way it is wrapped in try/catch — a repaint must
- * never be able to blank the app or leave a backdrop swallowing taps.
+ * never be able to blank the app or leave a backdrop (.sheet-overlay)
+ * swallowing taps.
  */
 (function () {
   "use strict";
@@ -18,6 +22,25 @@
   function S_(s) { s = s || st(); if (s && !s.pulseAi) s.pulseAi = PA.blankState(); return s; }
   function esc(t) { return PA.esc(t); }
   function sparkle() { try { return (window.I && window.I.sparkle) || "✦"; } catch (e) { return "✦"; } }
+  function q(t) { return String(t == null ? "" : t).replace(/['\\]/g, ""); }
+
+  // Small inline icons (stroke = currentColor) so the bar never depends on emoji.
+  var ICON = {
+    menu: '<svg viewBox="0 0 24 24" class="pa-ico"><path d="M4 8h16M4 16h10"/></svg>',
+    pencil: '<svg viewBox="0 0 24 24" class="pa-ico"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M14 6l4 4"/></svg>',
+    close: '<svg viewBox="0 0 24 24" class="pa-ico"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+    chevron: '<svg viewBox="0 0 24 24" class="pa-ico pa-ico-sm"><path d="M7 10l5 5 5-5"/></svg>',
+    plus: '<svg viewBox="0 0 24 24" class="pa-ico"><path d="M12 5v14M5 12h14"/></svg>',
+    send: '<svg viewBox="0 0 24 24" class="pa-ico"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
+    copy: '<svg viewBox="0 0 24 24" class="pa-ico pa-ico-sm"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 0 1 1-1h10"/></svg>',
+    save: '<svg viewBox="0 0 24 24" class="pa-ico pa-ico-sm"><path d="M6 4h12v16l-6-4-6 4z"/></svg>',
+    film: '<svg viewBox="0 0 24 24" class="pa-ico pa-ico-sm"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/></svg>',
+    search: '<svg viewBox="0 0 24 24" class="pa-ico pa-ico-sm"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>',
+    brain: '<svg viewBox="0 0 24 24" class="pa-ico"><path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a3 3 0 0 0-3-1z"/><path d="M15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" class="pa-ico pa-ico-sm"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>',
+    check: '<svg viewBox="0 0 24 24" class="pa-ico pa-ico-sm"><path d="M5 12l5 5 9-10"/></svg>'
+  };
+  ui.ICON = ICON;
 
   // A single choke point for every whole-app repaint.
   ui.repaint = function () {
@@ -46,45 +69,120 @@
     s.pulseAi.open = false;
     s.pulseAi.showMemory = false;
     s.pulseAi.showThreads = false;
+    s.pulseAi.showPlatformMenu = false;
     s.coachOpen = false;
     ui.repaint();
   };
 
-  // ── Threads drawer ──────────────────────────────────────────────────────
-  ui.threadsDrawer = function (s) {
-    s = S_(s);
-    var threads = (s.pulseAi && s.pulseAi.threads) || [];
-    var activeId = s.pulseAi && s.pulseAi.activeThreadId;
-    return '<div class="pa-threads-drawer">' +
-      '<div class="pa-threads-header">' +
-        '<div class="pa-threads-title">💬 Conversations (' + threads.length + ')</div>' +
-        '<div class="pa-threads-head-actions">' +
-          '<button class="pa-chip-mini pa-chip-primary" onclick="newPulseAiThread()">+ New Chat</button>' +
-          '<button class="pa-mem-close" onclick="togglePulseAiThreads(event)">×</button>' +
-        '</div>' +
-      '</div>' +
-      '<p class="pa-mem-desc">Switch between creative brainstorming sessions, video scripts, and research threads.</p>' +
-      '<div class="pa-threads-list">' +
-        threads.map(function (t) {
-          var isActive = t.id === activeId;
-          var msgCount = (t.messages || []).length;
-          var dateStr = t.updatedAt ? new Date(t.updatedAt).toLocaleDateString([], { month: "short", day: "numeric" }) : "Today";
-          return '<div class="pa-thread-item ' + (isActive ? "pa-thread-active" : "") + '" onclick="switchPulseAiThread(\'' + t.id + '\')">' +
-            '<div class="pa-thread-info">' +
-              '<div class="pa-thread-title">' + esc(t.title || "Creative Session") + '</div>' +
-              '<div class="pa-thread-meta">' + dateStr + ' · ' + msgCount + ' msgs</div>' +
-            '</div>' +
-            '<div class="pa-thread-actions">' +
-              (isActive ? '<span class="pa-thread-curr-pill">Active</span>' : "") +
-              '<button class="pa-thread-del" onclick="deletePulseAiThread(\'' + t.id + '\', event)" title="Delete conversation">🗑️</button>' +
-            '</div>' +
-          '</div>';
-        }).join("") +
-      '</div>' +
-    '</div>';
+  // Thread titles used to be stored with a trailing "..."; CSS truncates now.
+  function cleanTitle(t) {
+    var x = String((t && t.title) || "").replace(/\.\.\.$|…$/, "").trim();
+    if (!x || x === "Creative Session" || x === "New Conversation") return "New chat";
+    return x;
+  }
+  ui.cleanTitle = cleanTitle;
+
+  // Groups chats by last activity, like ChatGPT's history list.
+  function groupLabel(ts, now) {
+    if (!ts) return "Today";
+    var d = new Date(ts); var n = new Date(now || Date.now());
+    var startToday = new Date(n.getFullYear(), n.getMonth(), n.getDate()).getTime();
+    var day = 86400000;
+    if (d.getTime() >= startToday) return "Today";
+    if (d.getTime() >= startToday - day) return "Yesterday";
+    if (d.getTime() >= startToday - 7 * day) return "Previous 7 days";
+    if (d.getTime() >= startToday - 30 * day) return "Previous 30 days";
+    return "Older";
+  }
+  ui.groupLabel = groupLabel;
+
+  ui.groupThreads = function (threads, now) {
+    var order = ["Today", "Yesterday", "Previous 7 days", "Previous 30 days", "Older"];
+    var buckets = {};
+    (threads || []).slice().sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); })
+      .forEach(function (t) {
+        var g = groupLabel(t.updatedAt || t.createdAt, now);
+        (buckets[g] = buckets[g] || []).push(t);
+      });
+    return order.filter(function (g) { return buckets[g] && buckets[g].length; })
+      .map(function (g) { return { label: g, threads: buckets[g] }; });
   };
 
-  // ── Memory drawer ───────────────────────────────────────────────────────
+  // ── Side menu: separate saved chats ─────────────────────────────────────
+  ui.threadsDrawer = function (s) {
+    s = S_(s);
+    var P = s.pulseAi;
+    var threads = (P.threads || []).filter(function (t) {
+      // Hide empty chats except the one that is open right now.
+      return (t.messages && t.messages.length) || t.id === P.activeThreadId;
+    });
+    var activeId = P.activeThreadId;
+    var memCount = ((P.memory && P.memory.characterTraits && P.memory.characterTraits.length) || 0) +
+                   ((P.memory && P.memory.likes && P.memory.likes.length) || 0) +
+                   ((P.memory && P.memory.customRules && P.memory.customRules.length) || 0);
+    var name = (s.user && (s.user.name || s.user.handle)) || "Creator";
+    var initial = String(name).trim().charAt(0).toUpperCase() || "C";
+
+    var groups = ui.groupThreads(threads).map(function (g) {
+      return '<div class="pa-side-group">' +
+        '<div class="pa-side-label">' + esc(g.label) + '</div>' +
+        g.threads.map(function (t) {
+          var title = cleanTitle(t);
+          var isActive = t.id === activeId;
+          return '<div class="pa-side-item' + (isActive ? " is-active" : "") + '" data-title="' + esc(title.toLowerCase()) + '" ' +
+              'onclick="switchPulseAiThread(\'' + q(t.id) + '\')" role="button" tabindex="0">' +
+            '<span class="pa-side-item-title">' + esc(title) + '</span>' +
+            '<button class="pa-side-del" onclick="deletePulseAiThread(\'' + q(t.id) + '\', event)" aria-label="Delete chat" title="Delete chat">' + ICON.trash + '</button>' +
+          '</div>';
+        }).join("") +
+      '</div>';
+    }).join("");
+
+    return '<div class="pa-side-scrim" onclick="togglePulseAiThreads(event)"></div>' +
+      '<aside class="pa-side" aria-label="Chats">' +
+        '<div class="pa-side-search">' + ICON.search +
+          '<input id="pa-chat-search" type="search" placeholder="Search chats" autocomplete="off" oninput="plusAiFilterChats(this.value)">' +
+        '</div>' +
+        '<button class="pa-side-row" onclick="newPulseAiThread()">' + ICON.pencil + '<span>New chat</span></button>' +
+        '<button class="pa-side-row" onclick="togglePulseAiMemory(event)">' + ICON.brain + '<span>Memory</span>' +
+          (memCount ? '<span class="pa-side-count">' + memCount + '</span>' : "") + '</button>' +
+        '<div class="pa-side-list" id="pa-side-list">' +
+          (groups || '<div class="pa-side-empty">Your chats will show up here.</div>') +
+          '<div class="pa-side-empty pa-side-nomatch" style="display:none">No chats match.</div>' +
+        '</div>' +
+        '<div class="pa-side-foot">' +
+          '<span class="pa-avatar">' + esc(initial) + '</span>' +
+          '<span class="pa-side-name">' + esc(name) + '</span>' +
+        '</div>' +
+      '</aside>';
+  };
+
+  // Search filters rows in place, so typing never repaints the app (and
+  // never drops keyboard focus).
+  ui.filterChats = function (value) {
+    try {
+      var v = String(value || "").toLowerCase().trim();
+      var list = document.getElementById("pa-side-list");
+      if (!list) return;
+      var any = false;
+      var groups = list.querySelectorAll(".pa-side-group");
+      for (var g = 0; g < groups.length; g++) {
+        var items = groups[g].querySelectorAll(".pa-side-item");
+        var shown = 0;
+        for (var i = 0; i < items.length; i++) {
+          var hit = !v || (items[i].getAttribute("data-title") || "").indexOf(v) !== -1;
+          items[i].style.display = hit ? "" : "none";
+          if (hit) shown++;
+        }
+        groups[g].style.display = shown ? "" : "none";
+        if (shown) any = true;
+      }
+      var nm = list.querySelector(".pa-side-nomatch");
+      if (nm) nm.style.display = (v && !any) ? "" : "none";
+    } catch (e) {}
+  };
+
+  // ── Memory panel ────────────────────────────────────────────────────────
   ui.memoryDrawer = function (s) {
     s = S_(s);
     var mem = (s.pulseAi && s.pulseAi.memory) || {
@@ -99,24 +197,68 @@
     };
     return '<div class="pa-mem-drawer">' +
       '<div class="pa-mem-header">' +
-        '<div class="pa-mem-title">🧠 Plus AI Creator Memory</div>' +
-        '<button class="pa-mem-close" onclick="togglePulseAiMemory(event)">×</button>' +
+        '<div class="pa-mem-title">Memory</div>' +
+        '<button class="pa-mem-close" onclick="togglePulseAiMemory(event)" aria-label="Close memory">×</button>' +
       '</div>' +
-      '<p class="pa-mem-desc">Plus AI learns your voice, preferences, topics, and pet peeves so it never wastes your time with generic filler.</p>' +
-      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Learned Character Traits</div><div class="pa-mem-tags">' + tags(mem.characterTraits, "pa-mem-tag-trait") + '</div></div>' +
-      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">What You Love (Likes)</div><div class="pa-mem-tags">' + tags(mem.likes, "pa-mem-tag-like", "✓ ") + '</div></div>' +
-      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">What Plus AI Avoids (Dislikes)</div><div class="pa-mem-tags">' + tags(mem.dislikes, "pa-mem-tag-dislike", "✕ ") + '</div></div>' +
-      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Topics &amp; Entities Remembered</div><div class="pa-mem-tags">' + tags(mem.keyTopics, "pa-mem-tag-topic", "# ") + '</div></div>' +
-      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Custom Directives</div><div class="pa-mem-tags">' + tags(mem.customRules, "pa-mem-tag-rule", "⚡ ") + '</div></div>' +
+      '<p class="pa-mem-desc">What Plus AI remembers about your voice, topics and preferences.</p>' +
+      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Character traits</div><div class="pa-mem-tags">' + tags(mem.characterTraits, "pa-mem-tag-trait") + '</div></div>' +
+      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Likes</div><div class="pa-mem-tags">' + tags(mem.likes, "pa-mem-tag-like", "✓ ") + '</div></div>' +
+      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Avoids</div><div class="pa-mem-tags">' + tags(mem.dislikes, "pa-mem-tag-dislike", "✕ ") + '</div></div>' +
+      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Topics</div><div class="pa-mem-tags">' + tags(mem.keyTopics, "pa-mem-tag-topic", "# ") + '</div></div>' +
+      '<div class="pa-mem-sec"><div class="pa-mem-sec-title">Your rules</div><div class="pa-mem-tags">' + tags(mem.customRules, "pa-mem-tag-rule") + '</div></div>' +
       '<div class="pa-mem-add-row">' +
-        '<input id="pa-custom-rule-input" class="pa-mem-input" placeholder="Add custom directive (e.g. Always suggest WWE angles)" onkeydown="if(event.key===\'Enter\'){addPulseAiCustomRule();}">' +
-        '<button class="pa-mem-btn" onclick="addPulseAiCustomRule()">+ Add</button>' +
+        '<input id="pa-custom-rule-input" class="pa-mem-input" placeholder="Add a rule, e.g. Always suggest WWE angles" onkeydown="if(event.key===\'Enter\'){addPulseAiCustomRule();}">' +
+        '<button class="pa-mem-btn" onclick="addPulseAiCustomRule()">Add</button>' +
       '</div>' +
-      '<div class="pa-mem-footer"><button class="pa-mem-reset-btn" onclick="resetPulseAiMemory()">Reset to default memory</button></div>' +
+      '<div class="pa-mem-footer"><button class="pa-mem-reset-btn" onclick="resetPulseAiMemory()">Reset memory</button></div>' +
     '</div>';
   };
 
-  // ── The floating coach: FAB + sheet ─────────────────────────────────────
+  // ── Empty chat: what ChatGPT shows before the first message ─────────────
+  function emptyState(P) {
+    var niche = P.niche || "your niche";
+    var ACTIONS = (PA.cards && PA.cards.PULSE_AI_ACTIONS) || [];
+    var pick = ["develop", "script", "espn"];
+    var chips = ACTIONS.filter(function (a) { return pick.indexOf(a.id) !== -1; }).map(function (a) {
+      return '<button class="pa-suggest" onclick="sendPulseAiMessage(\'' + q(a.prompt) + '\', \'' + q(a.action) + '\')">' +
+        esc(String(a.label).replace(/^[^A-Za-z]+/, "")) + '</button>';
+    }).join("");
+    var fmt = P.platform === "instagram" ? "instagram" : "tiktok";
+    return '<div class="pa-empty">' +
+      '<div class="pa-empty-mark">' + sparkle() + '</div>' +
+      '<h2 class="pa-empty-title">What do you want to create?</h2>' +
+      '<div class="pa-suggest-grid">' +
+        '<button class="pa-suggest" onclick="generatePulseStatCard(\'' + q(niche === "your niche" ? "Trending Topic" : niche) + '\', \'' + fmt + '\')">Make a stat card</button>' +
+        chips +
+      '</div>' +
+    '</div>';
+  }
+
+  // ── One message row ─────────────────────────────────────────────────────
+  function messageRow(m, isLast, loading) {
+    if (m.role === "user") {
+      return '<div class="pa-msg pa-msg-user"><div class="pa-bubble pa-bubble-user">' +
+        esc(m.content).replace(/\n/g, "<br>") + '</div></div>';
+    }
+    var isScript = PA.safe(function () { return PA.cards.detectScript(m.content); }, false);
+    var statCardHtml = m.statCard ? PA.safe(function () { return PA.cards.renderStatCard(m.statCard, m.id); }, "") : "";
+    var body = PA.safe(function () { return PA.cards.renderMsgContent(m.content, m.id, m.action); }, esc(m.content || ""));
+    var followups = (isLast && !loading) ? PA.safe(function () { return PA.cards.getFollowupChips(m.content, m.action); }, []) : [];
+    var followupsHtml = followups.length ? '<div class="pa-followups"><div class="pa-follow-chips">' +
+      followups.map(function (f) {
+        return '<button class="pa-follow-chip" onclick="sendPulseAiMessage(\'' + q(f.prompt) + '\', \'' + q(f.action) + '\')">' + esc(String(f.label).replace(/^[^A-Za-z0-9]+/, "")) + '</button>';
+      }).join("") + '</div></div>' : "";
+    return '<div class="pa-msg pa-msg-ai">' +
+      '<div class="pa-bubble pa-bubble-ai">' + body + '</div>' + statCardHtml +
+      '<div class="pa-msg-actions">' +
+        '<button class="pa-act" onclick="copyPulseAiMessage(\'' + q(m.id) + '\')" aria-label="Copy" title="Copy">' + ICON.copy + '</button>' +
+        '<button class="pa-act" onclick="pulseAiSaveScript(\'' + q(m.id) + '\')" aria-label="Save" title="Save to calendar">' + ICON.save + '</button>' +
+        (isScript ? '<button class="pa-act pa-act-primary" onclick="pulseAiShootScript(\'' + q(m.id) + '\')">' + ICON.film + '<span>Shoot in Studio</span></button>' : "") +
+      '</div>' + followupsHtml +
+    '</div>';
+  }
+
+  // ── The full-screen Plus AI ─────────────────────────────────────────────
   ui.floatingCoach = function () {
     var s = st();
     if (!s || s.mode !== "app") return "";
@@ -127,111 +269,78 @@
     var fab = '<button id="fab-coach" class="fab-coach" onclick="openPulseAi()" aria-label="Pulse AI">' + sparkle() + '<span>Pulse AI</span></button>';
     if (!open) return fab;
 
-    var traitCount = ((P.memory && P.memory.characterTraits && P.memory.characterTraits.length) || 3) +
-                     ((P.memory && P.memory.likes && P.memory.likes.length) || 4);
-    var threadCount = (P.threads && P.threads.length) || 1;
-
-    var ACTIONS = (PA.cards && PA.cards.PULSE_AI_ACTIONS) || [];
-    var quickChips = !hasMessages ? ACTIONS.map(function (a) {
-      return '<button class="pa-chip" onclick="sendPulseAiMessage(\'' + String(a.prompt).replace(/['\\]/g, "") + '\', \'' + a.action + '\')">' + a.label + '</button>';
-    }).join("") : "";
-
     // Each message row goes through PA.safe so one malformed message cannot
     // abort the whole-page innerHTML assignment.
-    var messagesHtml = hasMessages ? P.messages.map(function (m) {
-      if (m.role === "user") {
-        return '<div class="pa-msg pa-msg-user"><div class="pa-bubble pa-bubble-user">' +
-          esc(m.content).replace(/\n/g, "<br>") + '</div></div>';
-      }
-      var isScript = PA.cards.detectScript(m.content);
-      var followups = PA.cards.getFollowupChips(m.content, m.action);
-      var followupsHtml = followups.length ? '<div class="pa-followups">' +
-        '<div class="pa-follow-lbl">Next moves:</div><div class="pa-follow-chips">' +
-        followups.map(function (f) {
-          return '<button class="pa-follow-chip" onclick="sendPulseAiMessage(\'' + String(f.prompt).replace(/['\\]/g, "") + '\', \'' + f.action + '\')">' + f.label + '</button>';
-        }).join("") + '</div></div>' : "";
-      var statCardHtml = m.statCard ? PA.safe(function () { return PA.cards.renderStatCard(m.statCard, m.id); }, "") : "";
-      var body = PA.safe(function () { return PA.cards.renderMsgContent(m.content, m.id, m.action); }, esc(m.content || ""));
-      return '<div class="pa-msg pa-msg-ai">' + statCardHtml +
-        '<div class="pa-bubble pa-bubble-ai">' + body + '</div>' +
-        '<div class="pa-msg-actions">' +
-          (isScript ? '<button class="pa-act pa-act-primary" onclick="pulseAiShootScript(\'' + m.id + '\')">🎬 Shoot in Studio</button>' : "") +
-          '<button class="pa-act" onclick="pulseAiSaveScript(\'' + m.id + '\')">💾 Save</button>' +
-          '<button class="pa-act" onclick="copyPulseAiMessage(\'' + m.id + '\')">📋 Copy</button>' +
-        '</div>' + followupsHtml +
-      '</div>';
-    }).join("") : (
-      '<div class="pa-welcome">' +
-        '<div class="pa-welcome-icon">' + sparkle() + '</div>' +
-        '<h4>Plus AI — Your Creative Partner</h4>' +
-        '<p>Brainstorm bold angles, develop your own ideas into camera-ready scripts, or generate real stat-card images.</p>' +
-      '</div>' +
-      '<div class="pa-modes-grid">' +
-        '<div class="pa-mode-card" onclick="generatePulseStatCard(\'United States Marines\', \'instagram\')">' +
-          '<div class="pa-mode-badge" style="background:var(--ac);color:#000;">MODE C</div>' +
-          '<div class="pa-mode-title">📸 Stat Cards &amp; Posts</div>' +
-          '<div class="pa-mode-desc">Real rendered Instagram 4:5 carousels &amp; TikTok 9:16 posts with live photos.</div>' +
-        '</div>' +
-        '<div class="pa-mode-card" onclick="sendPulseAiMessage(\'I have an idea for a video. Help me develop it into 3 strong creative angles.\', \'ideas\')">' +
-          '<div class="pa-mode-badge">MODE B</div>' +
-          '<div class="pa-mode-title">💡 Bring Your Own Idea</div>' +
-          '<div class="pa-mode-desc">Bring any concept, question, or rough topic and turn it into cards.</div>' +
-        '</div>' +
-        '<div class="pa-mode-card" onclick="sendPulseAiMessage(\'Fetch today\\\'s breaking ESPN sports headlines and give me 3 viral debate angles.\', \'news\')">' +
-          '<div class="pa-mode-badge">MODE A</div>' +
-          '<div class="pa-mode-title">🌐 Live ESPN &amp; Trends</div>' +
-          '<div class="pa-mode-desc">Real-time headlines and breaking sports debates ready to film today.</div>' +
-        '</div>' +
-      '</div>' +
-      '<div class="pa-chips">' + quickChips + '</div>'
-    );
+    var main;
+    if (P.showMemory) {
+      main = PA.safe(function () { return ui.memoryDrawer(s); }, "");
+    } else if (hasMessages) {
+      var n = P.messages.length;
+      main = P.messages.map(function (m, i) {
+        return PA.safe(function () { return messageRow(m, i === n - 1, P.loading); }, "");
+      }).join("");
+    } else {
+      main = emptyState(P);
+    }
 
-    var drawerContent = messagesHtml;
-    if (P.showThreads) drawerContent = ui.threadsDrawer(s);
-    else if (P.showMemory) drawerContent = ui.memoryDrawer(s);
+    var platform = P.platform === "instagram" ? "instagram" : "tiktok";
+    var platLabel = platform === "instagram" ? "Instagram" : "TikTok";
+    var platformMenu = P.showPlatformMenu
+      ? '<div class="pa-menu-scrim" onclick="plusAiTogglePlatformMenu(event)"></div>' +
+        '<div class="pa-menu" role="menu">' +
+          '<div class="pa-menu-label">Creating for</div>' +
+          ["tiktok", "instagram"].map(function (p) {
+            var on = p === platform;
+            return '<button class="pa-menu-item' + (on ? " is-on" : "") + '" role="menuitemradio" aria-checked="' + on + '" onclick="plusAiSetPlatform(\'' + p + '\')">' +
+              '<span>' + (p === "instagram" ? "Instagram" : "TikTok") + '</span>' + (on ? ICON.check : "") + '</button>';
+          }).join("") +
+        '</div>'
+      : "";
 
     var attachHtml = P.attachment
-      ? '<div class="pa-attach-chip"><img src="' + P.attachment.dataUrl + '" alt="attachment"/>' +
+      ? '<div class="pa-attach-chip"><img src="' + esc(P.attachment.dataUrl) + '" alt="attachment"/>' +
         '<span>' + esc(P.attachment.name || "photo") + '</span>' +
         '<button onclick="clearPulseAiPhoto()" aria-label="Remove photo">×</button></div>'
       : "";
 
+    var canSend = !P.loading;
+
     return fab +
-      '<div class="sheet-overlay open" onclick="if(event.target===this){closePulseAi()}">' +
-        '<div class="sheet pulse-ai-sheet" onclick="event.stopPropagation()">' +
-          '<div class="sheet-grip"></div>' +
-          '<div class="sheet-h">' +
-            '<div class="pa-header">' +
-              '<div class="pa-logo">' + sparkle() + '</div>' +
-              '<div><h3>Plus AI</h3><div class="pa-sub">Your creative partner</div></div>' +
+      '<div class="sheet-overlay open pa-overlay">' +
+        '<div class="sheet pulse-ai-sheet pa-full" role="dialog" aria-label="Plus AI" onclick="event.stopPropagation()">' +
+          '<header class="pa-top">' +
+            '<button class="pa-round" onclick="togglePulseAiThreads(event)" aria-label="Open chats">' + ICON.menu + '</button>' +
+            '<button class="pa-title-btn" onclick="plusAiTogglePlatformMenu(event)" aria-haspopup="menu">' +
+              '<span class="pa-title-mark">' + sparkle() + '</span>' +
+              '<span class="pa-title-text">Plus AI</span>' +
+              '<span class="pa-title-sub">' + platLabel + '</span>' + ICON.chevron +
+            '</button>' +
+            '<div class="pa-top-right">' +
+              '<button class="pa-round" onclick="newPulseAiThread()" aria-label="New chat" title="New chat">' + ICON.pencil + '</button>' +
+              '<button class="pa-round" onclick="closePulseAi()" aria-label="Close Plus AI" title="Close">' + ICON.close + '</button>' +
             '</div>' +
-            '<div class="pa-header-actions">' +
-              '<button class="pa-head-btn" onclick="newPulseAiThread()" title="Start New Chat">+ New</button>' +
-              '<button class="pa-head-btn ' + (P.showThreads ? "pa-head-btn-active" : "") + '" onclick="togglePulseAiThreads(event)" title="Conversations">💬 <span>' + threadCount + '</span></button>' +
-              '<button class="pa-head-btn ' + (P.showMemory ? "pa-head-btn-active" : "") + '" onclick="togglePulseAiMemory(event)" title="Creator Memory Profile">🧠 <span>' + traitCount + '</span></button>' +
-              '<button class="sheet-close" onclick="closePulseAi()">×</button>' +
+            platformMenu +
+          '</header>' +
+          '<div class="pa-chat' + (hasMessages || P.showMemory ? "" : " is-empty") + '" id="pulse-chat-messages">' +
+            '<div class="pa-col">' +
+              main +
+              (P.loading && !P.showMemory ? '<div class="pa-msg pa-msg-ai"><div class="pa-typing"><span></span><span></span><span></span></div></div>' : "") +
+              ((s.errors && s.errors.pulseAi && !P.showMemory) ? PA.safe(function () { return window.errCard(s.errors.pulseAi, "plusAiRetryLast()", "pulseAi"); }, "") : "") +
             '</div>' +
           '</div>' +
-          '<div class="pa-context-bar">' +
-            '<span class="pa-context-pill">📱 ' + esc(String(P.platform || "tiktok").toUpperCase()) + '</span>' +
-            '<span class="pa-context-pill">🎯 ' + esc(P.goal || "views") + '</span>' +
-            '<span class="pa-context-pill">🔥 ' + esc(P.niche || "creator") + '</span>' +
+          '<div class="pa-composer-wrap">' +
+            attachHtml +
+            '<div class="pa-composer">' +
+              '<label class="pa-attach-btn" title="Attach a photo" aria-label="Attach a photo">' + ICON.plus +
+                '<input type="file" accept="image/*" style="display:none" onchange="plusAiAttachPhoto(this)">' +
+              '</label>' +
+              '<textarea id="pulse-input" class="pa-input" rows="1" placeholder="Ask Plus AI" enterkeyhint="send" ' +
+                'oninput="this.style.height=\'auto\';this.style.height=Math.min(this.scrollHeight,140)+\'px\';S.pulseAi.input=this.value" ' +
+                'onkeydown="if(event.key===\'Enter\' && !event.shiftKey){event.preventDefault();sendPulseAiMessage();}">' + esc(P.input || "") + '</textarea>' +
+              '<button class="pa-send" onclick="sendPulseAiMessage()" ' + (canSend ? "" : "disabled") + ' aria-label="Send">' + ICON.send + '</button>' +
+            '</div>' +
           '</div>' +
-          '<div class="pa-chat" id="pulse-chat-messages">' +
-            drawerContent +
-            (P.loading ? '<div class="pa-msg pa-msg-ai"><div class="pa-bubble pa-bubble-ai pa-typing"><span></span><span></span><span></span></div></div>' : "") +
-            ((s.errors && s.errors.pulseAi) ? PA.safe(function () { return window.errCard(s.errors.pulseAi, "sendPulseAiMessage", "pulseAi"); }, "") : "") +
-          '</div>' +
-          '<div class="pa-inputbar">' +
-            '<label class="pa-attach-btn" title="Attach a photo">📎' +
-              '<input type="file" accept="image/*" style="display:none" onchange="plusAiAttachPhoto(this)">' +
-            '</label>' +
-            '<textarea id="pulse-input" class="pa-input" rows="1" placeholder="Tell Plus AI what you want to create..." ' +
-              'oninput="this.style.height=\'auto\';this.style.height=Math.min(this.scrollHeight,120)+\'px\';S.pulseAi.input=this.value" ' +
-              'onkeydown="if(event.key===\'Enter\' && !event.shiftKey){event.preventDefault();sendPulseAiMessage();}">' + esc(P.input || "") + '</textarea>' +
-            '<button class="pa-send" onclick="sendPulseAiMessage()" ' + (P.loading ? "disabled" : "") + ' aria-label="Send">' + (function () { try { return (window.I && window.I.bolt) || "➤"; } catch (e) { return "➤"; } })() + '</button>' +
-          '</div>' +
-          attachHtml +
+          (P.showThreads ? PA.safe(function () { return ui.threadsDrawer(s); }, "") : "") +
         '</div>' +
       '</div>';
   };
