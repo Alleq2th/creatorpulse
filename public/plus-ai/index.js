@@ -38,6 +38,7 @@
       P.open = true;
       P.showMemory = false;
       P.showThreads = false;
+      P.showPlatformMenu = false;
       s.coachOpen = true;
       if (!P.niche && s.user && s.user.niches && s.user.niches[0]) P.niche = s.user.niches[0];
       if (!P.platform && (s.coachPlatform || (s.user && s.user.primaryPlatform))) {
@@ -74,6 +75,7 @@
     var P = ensure(s);
     P.showMemory = false;
     P.showThreads = false;
+    P.showPlatformMenu = false;
 
     var inputEl = document.getElementById("pulse-input");
     var text = (customText !== undefined ? customText : (inputEl ? inputEl.value : (P.input || ""))).trim();
@@ -165,7 +167,10 @@
         return;
       }
       try {
-        s.errors.pulseAi = "Plus AI is temporarily unavailable. Check your connection or try again.";
+        if (!s.errors) s.errors = {};
+        s.errors.pulseAi = (err && err.status === 401)
+          ? "Your session expired. Sign in again to keep chatting."
+          : "Plus AI couldn't reach the server. It may be waking up, so try again in a few seconds.";
         s.errors.coach = s.errors.pulseAi;
       } catch (e) {}
       toast("Plus AI error — try again");
@@ -189,6 +194,34 @@
   };
 
   window.newPulseAiThread = function () { PA.actions.newThread(); };
+
+  // Retry after an error: resend the last message instead of adding a copy.
+  window.plusAiRetryLast = function () {
+    var s = S_(); if (!s) return;
+    var P = ensure(s);
+    try { if (s.errors) { delete s.errors.pulseAi; delete s.errors.coach; } } catch (e) {}
+    var last = P.messages && P.messages[P.messages.length - 1];
+    if (!last || last.role !== "user") { PA.ui.repaint(); return; }
+    P.messages.pop();
+    var text = String(last.content || "").replace(/\n\[Attached photo:[^\]]*\]$/, "");
+    window.sendPulseAiMessage(text, last.action && last.action !== "chat" ? last.action : undefined);
+  };
+
+  window.plusAiTogglePlatformMenu = function (e) {
+    if (e) { if (e.preventDefault) e.preventDefault(); if (e.stopPropagation) e.stopPropagation(); }
+    var s = S_(); if (!s) return;
+    var P = ensure(s);
+    P.showPlatformMenu = !P.showPlatformMenu;
+    PA.ui.repaint();
+  };
+  window.plusAiSetPlatform = function (p) {
+    var s = S_(); if (!s) return;
+    var P = ensure(s);
+    P.platform = p === "instagram" ? "instagram" : "tiktok";
+    P.showPlatformMenu = false;
+    PA.ui.repaint();
+  };
+  window.plusAiFilterChats = function (v) { PA.ui.filterChats(v); };
   window.switchPulseAiThread = function (id) { PA.actions.switchThread(id); };
   window.deletePulseAiThread = function (id, e) { PA.actions.deleteThread(id, e); };
   window.togglePulseAiThreads = function (e) { PA.actions.toggleThreads(e); };

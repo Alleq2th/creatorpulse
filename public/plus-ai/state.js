@@ -25,7 +25,7 @@
     return {
       open: false, messages: [], loading: false, hydrating: false,
       platform: "tiktok", goal: "views", niche: "", brandVoice: "", input: "",
-      showMemory: false, showThreads: false, memory: null,
+      showMemory: false, showThreads: false, showPlatformMenu: false, memory: null,
       threads: [], activeThreadId: null, attachment: null
     };
   }
@@ -107,13 +107,14 @@
       if (active) {
         active.messages = S.pulseAi.messages || [];
         active.updatedAt = Date.now();
-        if ((!active.title || active.title === "New Conversation" || active.title === "Creative Session") && active.messages.length) {
+        if ((!active.title || active.title === "New chat" || active.title === "New Conversation" || active.title === "Creative Session") && active.messages.length) {
           var first = null;
           for (var i = 0; i < active.messages.length; i++) {
             if (active.messages[i].role === "user") { first = active.messages[i]; break; }
           }
           if (first && first.content) {
-            active.title = String(first.content).replace(/[#*`]/g, "").slice(0, 32).trim() + "...";
+            // Full first line; the side menu truncates with CSS.
+            active.title = String(first.content).split("\n")[0].replace(/[#*`]/g, "").slice(0, 60).trim();
           }
         }
       }
