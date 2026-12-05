@@ -1,0 +1,118 @@
+/* CreatorPulse — Plus AI full-screen chat (ChatGPT-style).
+ * Loaded after the inline styles in index.html, so these rules win.
+ * Everything is scoped under .pa-overlay / .pa-full so nothing else moves.
+ * Colours come from the app theme tokens; purple stays the accent. */
+
+.sheet-overlay.pa-overlay{align-items:stretch;justify-content:stretch;background:var(--bg);backdrop-filter:none;-webkit-backdrop-filter:none;z-index:210}
+.pulse-ai-sheet.pa-full{position:relative;width:100%;max-width:none;height:100vh;height:100dvh;max-height:none!important;border-radius:0!important;border:0!important;margin:0;padding:0!important;display:flex;flex-direction:column;background:var(--bg);color:var(--tx);box-shadow:none;animation:pa-in .18s ease-out;overflow:hidden}
+@keyframes pa-in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+.pa-full .pa-ico{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:0 0 auto}
+.pa-full .pa-ico-sm{width:16px;height:16px}
+
+/* Top bar */
+.pa-full .pa-top{position:relative;display:flex;align-items:center;gap:8px;padding:calc(10px + env(safe-area-inset-top)) 12px 8px;flex:0 0 auto;z-index:3}
+.pa-full .pa-round{width:42px;height:42px;border-radius:50%;border:0;background:var(--sf2);color:var(--tx);display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto;transition:background .15s}
+.pa-full .pa-round:active{transform:scale(.95)}
+.pa-full .pa-top-right{margin-left:auto;display:flex;gap:8px}
+.pa-full .pa-title-btn{display:flex;align-items:center;gap:6px;border:0;background:transparent;color:var(--tx);font:700 16px/1 var(--sans);padding:8px 10px;border-radius:12px;cursor:pointer;min-width:0}
+.pa-full .pa-title-btn:active{background:var(--sf2)}
+.pa-full .pa-title-mark{display:flex;color:#C084FC}
+.pa-full .pa-title-mark .icon{width:16px;height:16px;fill:none;stroke:currentColor}
+.pa-full .pa-title-sub{font:600 13px var(--sans);color:var(--mu)}
+.pa-full .pa-title-btn .pa-ico-sm{color:var(--mu)}
+
+/* Platform menu (under the title) */
+.pa-full .pa-menu-scrim{position:fixed;inset:0;z-index:4}
+.pa-full .pa-menu{position:absolute;top:calc(100% - 2px);left:60px;z-index:5;min-width:200px;background:var(--sf);border:1px solid var(--br2);border-radius:14px;padding:6px;box-shadow:0 14px 40px rgba(0,0,0,.35)}
+.pa-full .pa-menu-label{font:700 11px var(--sans);color:var(--mu);padding:8px 10px 6px;text-transform:uppercase;letter-spacing:.06em}
+.pa-full .pa-menu-item{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;border:0;background:transparent;color:var(--tx);font:600 14px var(--sans);padding:11px 10px;border-radius:10px;cursor:pointer}
+.pa-full .pa-menu-item.is-on{color:var(--ac)}
+.pa-full .pa-menu-item:active{background:var(--sf2)}
+
+/* Conversation */
+.pa-full .pa-chat{flex:1 1 auto;min-height:0;max-height:none;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;padding:8px 0 16px;display:block;gap:0}
+.pa-full .pa-col{max-width:760px;margin:0 auto;padding:0 18px;display:flex;flex-direction:column;gap:22px}
+.pa-full .pa-chat.is-empty{display:flex;align-items:center}
+.pa-full .pa-chat.is-empty .pa-col{width:100%;margin:auto}
+.pa-full .pa-msg{display:flex;flex-direction:column}
+.pa-full .pa-msg-user{align-items:flex-end}
+.pa-full .pa-bubble{font:500 15px/1.6 var(--sans);word-break:break-word}
+.pa-full .pa-bubble-user{max-width:82%;background:var(--sf2);color:var(--tx);border-radius:22px;padding:10px 16px;border:0}
+.pa-full .pa-bubble-ai{max-width:100%;background:transparent;color:var(--tx);padding:0;border-radius:0;border:0}
+.pa-full .pa-bubble-ai .pa-h{font-size:15px;margin:14px 0 6px}
+.pa-full .pa-msg-ai .pa-statcard-box{margin-top:12px}
+
+/* Under each reply: quiet icon actions */
+.pa-full .pa-msg-actions{display:flex;gap:2px;margin-top:8px;align-items:center;flex-wrap:wrap}
+.pa-full .pa-act{display:inline-flex;align-items:center;gap:6px;background:transparent;border:0;color:var(--mu);border-radius:8px;padding:7px;font:600 12px var(--sans);cursor:pointer}
+.pa-full .pa-act:active{background:var(--sf2);color:var(--tx)}
+.pa-full .pa-act-primary{color:var(--ac);border:1px solid var(--br2);padding:6px 10px;margin-left:4px}
+
+/* Suggestions after the latest reply: one scrollable row */
+.pa-full .pa-followups{margin-top:10px;padding:0;border:0}
+.pa-full .pa-follow-lbl{display:none}
+.pa-full .pa-follow-chips{display:flex;gap:8px;overflow-x:auto;scrollbar-width:none;padding-bottom:2px;flex-wrap:nowrap}
+.pa-full .pa-follow-chips::-webkit-scrollbar{display:none}
+.pa-full .pa-follow-chip{flex:0 0 auto;white-space:nowrap;background:transparent;color:var(--tx);border:1px solid var(--br2);border-radius:999px;padding:8px 14px;font:600 13px var(--sans)}
+.pa-full .pa-follow-chip:active{background:var(--sf2)}
+
+/* Typing dots */
+.pa-full .pa-typing{display:flex;gap:5px;padding:6px 0}
+.pa-full .pa-typing span{width:8px;height:8px;background:var(--mu)}
+
+/* Error card sits in the column like a message */
+.pa-full .err-card{margin:0;border-radius:16px}
+
+/* Empty chat */
+.pa-full .pa-empty{text-align:center;padding:20px 0 40px}
+.pa-full .pa-empty-mark{width:52px;height:52px;margin:0 auto 14px;border-radius:16px;background:linear-gradient(135deg,#7C3AED,#EC4899);display:flex;align-items:center;justify-content:center;color:#fff}
+.pa-full .pa-empty-mark .icon{width:24px;height:24px;stroke:#fff;fill:none}
+.pa-full .pa-empty-title{font:700 22px/1.3 var(--sans);margin:0 0 22px;color:var(--tx)}
+.pa-full .pa-suggest-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;max-width:520px;margin:0 auto}
+.pa-full .pa-suggest{text-align:left;background:transparent;color:var(--tx);border:1px solid var(--br2);border-radius:16px;padding:14px;font:600 13.5px/1.35 var(--sans);cursor:pointer;min-height:56px}
+.pa-full .pa-suggest:active{background:var(--sf2)}
+
+/* Memory panel inside the column */
+.pa-full .pa-mem-drawer{margin:0;border-radius:18px;padding:18px}
+.pa-full .pa-mem-title{font:700 18px var(--sans)}
+
+/* Input bar: one pill */
+.pa-full .pa-composer-wrap{flex:0 0 auto;padding:8px 12px calc(10px + env(safe-area-inset-bottom));background:var(--bg)}
+.pa-full .pa-composer{max-width:760px;margin:0 auto;display:flex;align-items:flex-end;gap:6px;background:var(--sf2);border:1px solid var(--br2);border-radius:28px;padding:6px}
+.pa-full .pa-attach-btn{width:42px;height:42px;border-radius:50%;border:0;background:transparent;color:var(--tx);display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto}
+.pa-full .pa-input{flex:1 1 auto;min-width:0;border:0!important;outline:none;background:transparent!important;color:var(--tx);font:500 16px/1.4 var(--sans);resize:none;padding:10px 4px;max-height:140px;box-shadow:none!important}
+.pa-full .pa-input::placeholder{color:var(--mu)}
+.pa-full .pa-send{width:42px;height:42px;border-radius:50%;border:0;background:linear-gradient(135deg,#7C3AED,#EC4899);color:#fff;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:0 0 auto}
+.pa-full .pa-send:disabled{opacity:.45;cursor:default}
+.pa-full .pa-attach-chip{max-width:760px;margin:0 auto 8px}
+
+/* Side menu with saved chats */
+.pa-full .pa-side-scrim{position:absolute;inset:0;background:rgba(0,0,0,.5);z-index:20;animation:pa-fade .18s}
+.pa-full .pa-side{position:absolute;top:0;bottom:0;left:0;width:min(84vw,320px);background:var(--sf);border-right:1px solid var(--br);z-index:21;display:flex;flex-direction:column;padding:calc(12px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom));animation:pa-slide .2s ease-out}
+@keyframes pa-slide{from{transform:translateX(-100%)}to{transform:none}}
+@keyframes pa-fade{from{opacity:0}to{opacity:1}}
+.pa-full .pa-side-search{display:flex;align-items:center;gap:8px;background:var(--sf2);border-radius:14px;padding:0 12px;color:var(--mu);margin:0 4px 8px}
+.pa-full .pa-side-search input{flex:1;min-width:0;border:0;background:transparent;color:var(--tx);font:500 15px var(--sans);padding:11px 0;outline:none}
+.pa-full .pa-side-row{display:flex;align-items:center;gap:12px;width:100%;border:0;background:transparent;color:var(--tx);font:600 15px var(--sans);padding:11px 12px;border-radius:12px;cursor:pointer;text-align:left}
+.pa-full .pa-side-row:active{background:var(--sf2)}
+.pa-full .pa-side-count{margin-left:auto;font:600 12px var(--sans);color:var(--mu)}
+.pa-full .pa-side-list{flex:1 1 auto;min-height:0;overflow-y:auto;margin-top:8px;padding-top:4px;border-top:1px solid var(--br)}
+.pa-full .pa-side-label{font:700 12px var(--sans);color:var(--mu);padding:14px 12px 6px}
+.pa-full .pa-side-item{display:flex;align-items:center;gap:6px;padding:0 4px 0 12px;border-radius:12px;cursor:pointer;min-height:42px}
+.pa-full .pa-side-item:active{background:var(--sf2)}
+.pa-full .pa-side-item.is-active{background:rgba(var(--ac-rgb),.16);box-shadow:inset 3px 0 0 var(--ac)}
+.pa-full .pa-side-item-title{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:500 14.5px var(--sans);color:var(--tx)}
+.pa-full .pa-side-del{border:0;background:transparent;color:var(--mu);width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;cursor:pointer;opacity:.55}
+.pa-full .pa-side-del:active{opacity:1;color:var(--danger);background:var(--sf2)}
+.pa-full .pa-side-empty{color:var(--mu);font:500 13px var(--sans);padding:16px 12px}
+.pa-full .pa-side-foot{display:flex;align-items:center;gap:10px;padding:12px 8px 2px;border-top:1px solid var(--br);margin-top:6px}
+.pa-full .pa-avatar{width:34px;height:34px;border-radius:50%;background:linear-gradient(135deg,#7C3AED,#EC4899);color:#fff;font:700 14px var(--sans);display:flex;align-items:center;justify-content:center}
+.pa-full .pa-side-name{font:600 14px var(--sans);color:var(--tx);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+@media (min-width:900px){
+  .pa-full .pa-suggest-grid{grid-template-columns:repeat(3,1fr);max-width:700px}
+}
+@media (prefers-reduced-motion:reduce){
+  .pulse-ai-sheet.pa-full,.pa-full .pa-side,.pa-full .pa-side-scrim{animation:none}
+}

@@ -249,17 +249,25 @@
     var s = st();
     if (!s.pulseAi) s.pulseAi = PA.blankState();
     if (!s.pulseAi.threads) s.pulseAi.threads = [];
-    var t = { id: rid("thread"), title: "New Conversation", createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
-    s.pulseAi.threads.unshift(t);
-    s.pulseAi.activeThreadId = t.id;
+    try { if (s.errors) { delete s.errors.pulseAi; delete s.errors.coach; } } catch (e) {}
+    // Like ChatGPT: if the open chat is still empty, just stay on it instead
+    // of stacking up blank "New chat" rows in the side menu.
+    var active = s.pulseAi.threads.filter(function (x) { return x.id === s.pulseAi.activeThreadId; })[0];
+    if (!(active && !(s.pulseAi.messages && s.pulseAi.messages.length))) {
+      // Drop any other empty chats before adding the new one.
+      s.pulseAi.threads = s.pulseAi.threads.filter(function (x) { return x.messages && x.messages.length; });
+      var t = { id: rid("thread"), title: "New chat", createdAt: Date.now(), updatedAt: Date.now(), messages: [] };
+      s.pulseAi.threads.unshift(t);
+      s.pulseAi.activeThreadId = t.id;
+    }
     s.pulseAi.messages = [];
     s.pulseAi.showThreads = false;
     s.pulseAi.showMemory = false;
+    s.pulseAi.showPlatformMenu = false;
     s.pulseAi.input = "";
     PA.saveThreads(s);
     PA.ui.repaint();
     setTimeout(function () { var el = document.getElementById("pulse-input"); if (el) el.focus(); }, 100);
-    toast("Started new conversation");
   };
 
   actions.switchThread = function (threadId) {
@@ -269,6 +277,7 @@
     if (!t) return;
     s.pulseAi.activeThreadId = t.id;
     s.pulseAi.messages = PA.rehydrate(t.messages || []);
+    try { if (s.errors) { delete s.errors.pulseAi; delete s.errors.coach; } } catch (e) {}
     s.pulseAi.showThreads = false;
     s.pulseAi.showMemory = false;
     PA.ui.repaint();
@@ -281,7 +290,7 @@
     if (!s.pulseAi || !s.pulseAi.threads) return;
     if (s.pulseAi.threads.length <= 1) {
       s.pulseAi.threads[0].messages = [];
-      s.pulseAi.threads[0].title = "New Conversation";
+      s.pulseAi.threads[0].title = "New chat";
       s.pulseAi.messages = [];
       PA.saveThreads(s); PA.ui.repaint(); toast("Conversation reset");
       return;
@@ -299,7 +308,7 @@
     var s = st();
     if (!s.pulseAi) s.pulseAi = PA.blankState();
     s.pulseAi.showThreads = !s.pulseAi.showThreads;
-    if (s.pulseAi.showThreads) s.pulseAi.showMemory = false;
+    s.pulseAi.showPlatformMenu = false;
     PA.ui.repaint();
   };
 
@@ -309,7 +318,8 @@
     var s = st();
     if (!s.pulseAi) s.pulseAi = PA.blankState();
     s.pulseAi.showMemory = !s.pulseAi.showMemory;
-    if (s.pulseAi.showMemory) s.pulseAi.showThreads = false;
+    s.pulseAi.showThreads = false;
+    s.pulseAi.showPlatformMenu = false;
     PA.ui.repaint();
     if (s.pulseAi.showMemory && !s.pulseAi.memory) {
       PA.api.memoryGet().then(function (res) {

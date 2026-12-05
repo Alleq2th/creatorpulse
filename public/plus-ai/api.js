@@ -33,7 +33,9 @@
   // memory to this user.
   var sessionToken = function () {
     try {
-      if (window.S && window.S.token) return window.S.token;
+      // `const S` in core.js is a global lexical name, not window.S.
+      var live = (typeof S !== "undefined" ? S : null) || window.S;
+      if (live && live.token) return live.token;
       var saved = JSON.parse(localStorage.getItem("cp_v2") || "null");
       return (saved && saved.token) || null;
     } catch (_) { return null; }
@@ -58,7 +60,17 @@
   PA.get = get;
 
   // Chat / brainstorm / cards / scripts / hooks / news / 7-day plan — text engine.
-  api.chat = function (payload) { return post("/api/pulse-ai", payload); };
+  // The free server can be asleep or mid-deploy: retry once on a network
+  // failure or a 502/503/504 before showing an error.
+  api.chat = function (payload) {
+    return post("/api/pulse-ai", payload).catch(function (err) {
+      var transient = !err || !err.status || err.status === 502 || err.status === 503 || err.status === 504;
+      if (!transient) throw err;
+      return new Promise(function (r) { setTimeout(r, 2500); }).then(function () {
+        return post("/api/pulse-ai", payload);
+      });
+    });
+  };
 
   // THE FIX — the real stat-card engine, returns { images:[...], slides:[...] }.
   api.statCard = function (opts) {
