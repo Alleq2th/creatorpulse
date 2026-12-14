@@ -856,6 +856,21 @@ function asArray(parsed) {
 }
 
 // ─── API ────────────────────────────────────────────────────────────────────
+// 30-Day Beta tracking: generation requests carry the signed-in token so the
+// server can record a successful generation for beta creators, plus a short
+// description of what is being made. The server ignores both for everyone
+// else, and they never change what gets generated.
+function betaTrackHeaders(){
+  const h = {"Content-Type":"application/json"};
+  if(S.token) h.Authorization = "Bearer " + S.token;
+  return h;
+}
+function betaTrackInfo(fallbackTool){
+  let info = null;
+  try { if((S.tab === "create" || S.tab === "studio") && typeof window.cpCreateTrackInfo === "function") info = window.cpCreateTrackInfo(); } catch(_){}
+  info = info || {};
+  return { tool: info.tool || fallbackTool, platform: info.platform || null, format: info.format || null, template: info.template || null };
+}
 async function generateCardsWithRetry(payload) {
   // The concurrency limiter returns a 503 ("busy") when 3 generations are
   // already running server-wide — that's a deliberate, short-lived state,
@@ -869,7 +884,7 @@ async function generateCardsWithRetry(payload) {
     // locally-rendered cards, so the user never waits longer than the budget.
     const n = Array.isArray(payload && payload.slides) ? payload.slides.length : 1;
     const timeoutMs = window.CPGenerationBudget ? window.CPGenerationBudget.budgetMs(n) : 15000;
-    const cd = await api("/api/generate-cards", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),timeoutMs});
+    const cd = await api("/api/generate-cards", {method:"POST",headers:betaTrackHeaders(),body:JSON.stringify({ ...payload, cpTrack: betaTrackInfo("Graphics") }),timeoutMs});
     if (!cd.error) return cd;
     if (attempt === 0) await new Promise(r => setTimeout(r, 1500));
     else throw new Error(cd.error);
@@ -930,7 +945,7 @@ async function generateText(system, user, tone){
     window.cpShowPaywall("scripts");
     throw new Error("Daily script generation limit reached (5/5).");
   }
-  const d = await api(`/api/generate`, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({system,user,tone})});
+  const d = await api(`/api/generate`, {method:"POST",headers:betaTrackHeaders(),body:JSON.stringify({system,user,tone,cpTrack:betaTrackInfo("Script")})});
   if(d.error){
     if(d.error === "DAILY_LIMIT_REACHED" || d.limitType === "scripts") window.cpShowPaywall("scripts", d);
     throw new Error(d.error);
@@ -948,7 +963,7 @@ async function generateImage(prompt, format, count){
     window.cpShowPaywall("images");
     throw new Error("Daily graphic generation limit reached (3/3).");
   }
-  const d = await api(`/api/generate-image`, {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt,format,count:count||1})});
+  const d = await api(`/api/generate-image`, {method:"POST",headers:betaTrackHeaders(),body:JSON.stringify({prompt,format,count:count||1,cpTrack:betaTrackInfo("Image")})});
   if(d.error){
     if(d.error === "DAILY_LIMIT_REACHED" || d.limitType === "images") window.cpShowPaywall("images", d);
     throw new Error(d.error);
@@ -1455,7 +1470,15 @@ async function loadBetaStatus(){
   try {
     const d = await api("/api/beta/me", { headers: { Authorization: "Bearer " + S.token } });
     S.beta = (d && d.beta) || null;
-    if(S.tab === 'profile') render();
+    // Beta creators open on their Beta dashboard, once per app launch, as
+    // long as they haven't already moved somewhere else.
+    if(S.beta && !S.__betaLanded && S.tab === 'home' && S.mode === 'app' && S.beta.betaStatus !== 'rejected'){
+      S.__betaLanded = true;
+      window.setTab('beta');
+      return;
+    }
+    S.__betaLanded = true;
+    if(S.tab === 'profile' || S.tab === 'home') render();
   } catch(e){}
 }
 async function loadSaved(){ if(!S.token) return; try{ const d = await api(`/api/saved-posts?token=${S.token}`); S.saved = d.posts||[]; render(); }catch(e){} }
@@ -4871,9 +4894,9 @@ function pageStudio(){
 }
 
 function renderApp(){
-  const pageFns = { home: pageHome, hooks: pageHooks, calendar: pageCalendar, create: pageCreate, studio: pageStudio, profile: pageProfile, library: pageLibrary, discover: pageDiscover };
+  const pageFns = { home: pageHome, hooks: pageHooks, calendar: pageCalendar, create: pageCreate, studio: pageStudio, profile: pageProfile, library: pageLibrary, discover: pageDiscover, beta: (typeof window.pageBeta === "function" ? window.pageBeta : pageHome) };
   const pageHtml = (pageFns[S.tab] || pageHome)();
-  const TEX = { home:"dots", hooks:"grid", calendar:"cross", create:"diag", studio:"diag", profile:"dots", library:"grid", discover:"cross" };
+  const TEX = { home:"dots", hooks:"grid", calendar:"cross", create:"diag", studio:"diag", profile:"dots", library:"grid", discover:"cross", beta:"none" };
   document.getElementById("root").innerHTML = `<div class="app" data-tex="${TEX[S.tab]||'dots'}">${pageHtml}
     <nav class="tabbar">
       <button class="tab ${S.tab==='home'?'active':''}" aria-current="${S.tab==='home'?'page':'false'}" onclick="setTab('home')">${I.home}Home</button>
@@ -4905,6 +4928,8 @@ window.setTab = t => {
   render();
   if(t==='studio' && typeof window.svOpenCamera === 'function'){ window.svOpenCamera(); }
   if(t==='calendar'){ loadSchedule(); loadCalendarEvents(); loadAgendaSchedule(); } if(t==='profile'){ loadSaved(); } if(t==='hooks'){ loadActiveHooks(); }
+  if((t==='create' || t==='studio') && typeof window.cpBetaNoteSession === 'function') window.cpBetaNoteSession();
+  if(t==='beta' && typeof window.cpBetaLoad === 'function') window.cpBetaLoad();
 };
 function loadActiveHooks(){
   const userNiches = S.user?.niches || [];
@@ -4920,6 +4945,7 @@ function topBar(kicker, backTo, showRefresh){
   // or Discover. Now it only shows where the caller asks for it.
   return `<div class="topbar">${backTo ? `<button class="iconbtn tipbtn" data-tip="Back" title="Back" aria-label="Back" onclick="setTab('${backTo}')" style="margin-right:8px">${I.back}</button>` : ""}<div class="brand"><img src="/logo-64.png" class="brand-mark" alt="CreatorPulse"/><div class="brand-name">CreatorPulse</div></div>
     <div class="topbar-right">
+      ${S.beta && (S.beta.status === "active" || S.beta.status === "registered") ? `<button class="cp-beta-pill" aria-label="Open your 30-Day Beta dashboard" onclick="setTab('beta')">Beta</button>` : ""}
       <button class="iconbtn tipbtn pulse-ai-topbar-btn" data-tip="Pulse AI" title="Pulse AI" aria-label="Pulse AI" onclick="openPulseAi()" style="color:var(--tint-tx);font-weight:700">${I.sparkle}</button>
       ${showRefresh ? `<button class="iconbtn tipbtn" data-tip="Refresh trends" title="Refresh trends" aria-label="Refresh trends" onclick="loadTrends();loadNotifs();toast('Refreshing')">${I.refresh}</button>` : ""}
       <div class="bell-wrap">

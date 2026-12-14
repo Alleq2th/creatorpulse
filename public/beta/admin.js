@@ -16,6 +16,10 @@
     issued: null, // { id, code } shown once after it's generated
     email: null, // { configured, provider, from } | { configured:false, problem }
     note: "",
+    section: "apps", // apps | feedback | community
+    activity: {}, // application id -> testing progress
+    fb: { list: [], counts: {}, filter: "", category: "", loading: false, error: "", open: null, drafts: {}, saving: "", categories: [], statuses: [] },
+    cm: { loaded: false, loading: false, error: "", notice: "", form: { whatsappUrl: "", welcome: "", instructions: "" }, defaults: null, saving: false, fields: {} },
   };
 
   function headers() {
@@ -60,6 +64,41 @@
       var fresh = st.list.find(function (a) { return a.id === st.selected; });
       if (fresh) st.detail = fresh;
     }
+    render();
+  }
+
+  async function loadActivity(id) {
+    var r = await api("/api/admin/beta/applications/" + id + "/activity");
+    if (r.ok) { st.activity[id] = r.data.activity; render(); }
+  }
+
+  async function loadFeedback() {
+    st.fb.loading = true; st.fb.error = ""; render();
+    var qs = [];
+    if (st.fb.filter) qs.push("status=" + encodeURIComponent(st.fb.filter));
+    if (st.fb.category) qs.push("category=" + encodeURIComponent(st.fb.category));
+    var r = await api("/api/admin/beta/feedback" + (qs.length ? "?" + qs.join("&") : ""));
+    st.fb.loading = false;
+    if (r.status === 401) { st.auth = "out"; render(); return; }
+    if (!r.ok) { st.fb.error = r.data.error || "Couldn't load feedback."; render(); return; }
+    st.fb.list = r.data.feedback || [];
+    st.fb.counts = r.data.counts || {};
+    st.fb.categories = r.data.categories || [];
+    st.fb.statuses = r.data.statuses || [];
+    render();
+  }
+
+  async function loadSettings() {
+    st.cm.loading = true; st.cm.error = ""; render();
+    var r = await api("/api/admin/beta/settings");
+    st.cm.loading = false;
+    if (r.status === 401) { st.auth = "out"; render(); return; }
+    if (!r.ok) { st.cm.error = r.data.error || "Couldn't load the community settings."; render(); return; }
+    var x = r.data.settings;
+    st.cm.loaded = true;
+    st.cm.defaults = x.defaults;
+    st.cm.form = { whatsappUrl: x.whatsappUrl || "", welcome: x.welcome || "", instructions: x.instructions || "" };
+    st.cm.updatedAt = x.updatedAt; st.cm.updatedBy = x.updatedBy;
     render();
   }
 
@@ -167,6 +206,12 @@
     if (a.expires_at) betaRows.push(["Expires", esc(B.fmtDateTime(a.expires_at))]);
     if (a.status === "active") betaRows.push(["Days left", esc(beta.remainingDays) + (beta.betaStatus === "expired" ? " (ended)" : "")]);
     if (a.status === "registered") betaRows.push(["Beta", "Not activated yet"]);
+    var act = st.activity[a.id];
+    if (act && (a.status === "active" || a.status === "registered")) {
+      if (act.started) betaRows.push(["Testing progress", esc(act.daysCompleted) + " of 30 days completed" + (act.currentDay ? " · on day " + esc(act.currentDay) : "")]);
+      betaRows.push(["Activity", esc(act.generations) + " generations · " + esc(act.sessions) + " creation sessions · " + esc(act.logins) + " logins"]);
+      betaRows.push(["Last active", act.lastActiveAt ? esc(B.fmtDateTime(act.lastActiveAt)) : "Not yet"]);
+    }
 
     var notes = (a.notes || []).slice().reverse().map(function (n) {
       return '<div class="ad-note"><small>' + esc(B.fmtDateTime(n.at)) + " · " + esc(n.by) + "</small><p>" + esc(n.text) + "</p></div>";
@@ -196,35 +241,124 @@
       "</div>";
   }
 
+  var FB_STATUS = { submitted: "Submitted", under_review: "Under Review", planned: "Planned", in_progress: "In Progress", resolved: "Resolved", declined: "Declined" };
+  function viewFeedback() {
+    var f = st.fb;
+    var total = Object.keys(f.counts).reduce(function (n, k) { return n + (f.counts[k] || 0); }, 0);
+    var tabs = [["", "All", total]].concat(Object.keys(FB_STATUS).map(function (k) { return [k, FB_STATUS[k], f.counts[k] || 0]; }));
+    var tabHtml = tabs.map(function (t) { return '<button class="ad-tab" role="tab" data-fbfilter="' + t[0] + '" aria-selected="' + (f.filter === t[0]) + '">' + esc(t[1]) + ' <span class="n">' + t[2] + "</span></button>"; }).join("");
+    var cats = '<option value="">All categories</option>' + (f.categories || []).map(function (c) { return '<option value="' + esc(c.id) + '"' + (f.category === c.id ? " selected" : "") + ">" + esc(c.label) + "</option>"; }).join("");
+    var rows;
+    if (f.error) rows = '<div class="ad-empty">' + esc(f.error) + ' <button class="bt-link" data-act="fb-reload">Try again</button></div>';
+    else if (f.loading && !f.list.length) rows = '<div class="ad-empty">Loading feedback…</div>';
+    else if (!f.list.length) rows = '<div class="ad-empty">' + (f.filter || f.category ? "No feedback matches." : "No feedback yet. It will appear here as beta creators send it.") + "</div>";
+    else rows = f.list.map(function (x) {
+      var d = f.drafts[x.id] || { status: x.status, response: x.response || "" };
+      var dirty = d.status !== x.status || (d.response || "") !== (x.response || "");
+      var opts = Object.keys(FB_STATUS).map(function (k) { return '<option value="' + k + '"' + (d.status === k ? " selected" : "") + ">" + FB_STATUS[k] + "</option>"; }).join("");
+      var files = (x.attachments || []).map(function (a) { return a.url ? '<a class="fb-att" href="' + esc(a.url) + '" target="_blank" rel="noopener">' + (a.type.indexOf("image/") === 0 ? '<img src="' + esc(a.url) + '" alt="">' : "") + "<span>" + esc(a.name) + "</span></a>" : '<span class="fb-att"><span>' + esc(a.name) + "</span></span>"; }).join("");
+      return '<div class="fb-item"><div class="fb-hd"><b>' + esc(x.categoryLabel) + '</b><span class="fb-st ' + esc(x.status) + '">' + esc(x.statusLabel) + '</span></div>' +
+        '<div class="fb-meta">' + (x.creator ? esc(x.creator.name) + " · " + esc(x.creator.email) + " · " : "") + esc(x.relatedFeature) + " · " + "★".repeat(x.rating) + "☆".repeat(5 - x.rating) + " · " + esc(B.fmtDateTime(x.createdAt)) + "</div>" +
+        '<div class="fb-desc">' + esc(x.description) + "</div>" + (files ? '<div class="fb-atts">' + files + "</div>" : "") +
+        '<div class="fb-edit"><select class="bt-select" data-fbstatus="' + esc(x.id) + '">' + opts + "</select>" +
+        '<textarea class="bt-textarea" data-fbresp="' + esc(x.id) + '" maxlength="2000" placeholder="Reply to the creator (optional, they will see this)">' + esc(d.response || "") + "</textarea>" +
+        '<button class="bt-btn bt-btn-sm bt-btn-accent" data-fbsave="' + esc(x.id) + '"' + (!dirty || f.saving === x.id ? " disabled" : "") + ">" + (f.saving === x.id ? "Saving…" : "Save") + "</button></div></div>";
+    }).join("");
+    return '<div class="ad-single"><div class="ad-tabs" role="tablist">' + tabHtml + "</div>" +
+      '<div style="margin-bottom:10px;max-width:280px"><select class="bt-select" data-fbcat>' + cats + "</select></div>" +
+      (st.error ? '<div class="bt-alert bt-alert-err" role="alert">' + esc(st.error) + "</div>" : "") +
+      (st.notice ? '<div class="bt-alert bt-alert-ok" role="status">' + esc(st.notice) + "</div>" : "") +
+      '<div class="fb-list">' + rows + "</div></div>";
+  }
+
+  function viewCommunity() {
+    var c = st.cm;
+    if (c.loading && !c.loaded) return '<div class="ad-single"><div class="ad-empty">Loading…</div></div>';
+    if (c.error && !c.loaded) return '<div class="ad-single"><div class="ad-empty">' + esc(c.error) + ' <button class="bt-link" data-act="cm-reload">Try again</button></div></div>';
+    var d = c.defaults || {};
+    return '<div class="ad-single"><form id="f-community" class="ad-detail" style="position:static;max-width:680px">' +
+      "<h2>Community</h2><p class=\"bt-sub\">What beta creators see in the Community section of their dashboard.</p>" +
+      (c.notice ? '<div class="bt-alert bt-alert-ok" role="status">' + esc(c.notice) + "</div>" : "") +
+      (c.error ? '<div class="bt-alert bt-alert-err" role="alert">' + esc(c.error) + "</div>" : "") +
+      '<div class="bt-field' + (c.fields.whatsappUrl ? " has-err" : "") + '"><label for="cm-wa">WhatsApp group invitation link</label><input class="bt-input" id="cm-wa" name="whatsappUrl" type="url" inputmode="url" placeholder="https://chat.whatsapp.com/…" value="' + esc(c.form.whatsappUrl) + '">' +
+      (c.fields.whatsappUrl ? '<div class="bt-ferr">' + esc(c.fields.whatsappUrl) + "</div>" : '<div class="bt-hint">In WhatsApp: open the group, tap its name, then Invite via link, and copy it. Leave empty to hide the button.</div>') + "</div>" +
+      '<div class="bt-field"><label for="cm-welcome">Welcome message <span class="opt">(optional)</span></label><textarea class="bt-textarea" id="cm-welcome" name="welcome" maxlength="1200" placeholder="' + esc(d.welcome || "") + '">' + esc(c.form.welcome) + '</textarea><div class="bt-hint">Leave empty to use the default shown in grey.</div></div>' +
+      '<div class="bt-field"><label for="cm-ins">Participation instructions <span class="opt">(optional, one per line)</span></label><textarea class="bt-textarea" id="cm-ins" name="instructions" style="min-height:150px" maxlength="3000" placeholder="' + esc(d.instructions || "") + '">' + esc(c.form.instructions) + "</textarea></div>" +
+      (c.updatedAt ? '<div class="bt-hint" style="margin-bottom:12px">Last saved ' + esc(B.fmtDateTime(c.updatedAt)) + (c.updatedBy ? " by " + esc(c.updatedBy) : "") + "</div>" : "") +
+      '<button class="bt-btn bt-btn-accent" type="submit"' + (c.saving ? " disabled" : "") + ">" + (c.saving ? "Saving…" : "Save community settings") + "</button></form></div>";
+  }
+
+  function sectionTabs() {
+    var items = [["apps", "Applications"], ["feedback", "Feedback"], ["community", "Community"]];
+    return '<div class="ad-sections" role="tablist">' + items.map(function (i) { return '<button role="tab" data-section="' + i[0] + '" aria-selected="' + (st.section === i[0]) + '">' + i[1] + "</button>"; }).join("") + "</div>";
+  }
+
   function render() {
     if (st.auth === "checking") { root.innerHTML = '<div class="bt-page"><div class="ad-empty">Checking access…</div></div>'; return; }
     if (st.auth === "out") { root.innerHTML = viewLogin(); var k = document.getElementById("key"); if (k) k.focus(); return; }
     var active = document.activeElement;
     var keepSearch = active && active.name === "q";
     var keepNote = active && active.name === "note";
-    root.innerHTML = '<div class="ad-page"><div class="ad-bar"><a class="bt-brand" href="../"><img src="../logo-64.png" alt="">CreatorPulse</a><b style="font-size:13px">Beta applications</b><span class="sp"></span>' +
+    var keepSel = active && active.id && /^cm-/.test(active.id) ? active.id : (active && active.getAttribute && active.getAttribute("data-fbresp") ? "fbresp:" + active.getAttribute("data-fbresp") : null);
+    root.innerHTML = '<div class="ad-page"><div class="ad-bar"><a class="bt-brand" href="../"><img src="../logo-64.png" alt="">CreatorPulse</a><b style="font-size:13px">Beta admin</b><span class="sp"></span>' +
       '<span class="ad-who">' + esc(st.who) + '</span><button class="bt-link" data-act="reload">Refresh</button><button class="bt-link" data-act="logout">Sign out</button></div>' +
       (st.email && !st.email.configured ? '<div class="ad-banner" role="status"><b>Automatic invitation emails are off.</b> Approving still creates a code for you to share by hand. To turn emails on, add EMAIL_PROVIDER, EMAIL_API_KEY and EMAIL_FROM in your Render environment settings.' + (st.email.problem ? " (" + esc(st.email.problem) + ")" : "") + "</div>" : "") +
-      '<div class="ad-wrap"><div>' + viewList() + "</div>" + viewDetail() + "</div></div>";
+      sectionTabs() +
+      (st.section === "feedback" ? viewFeedback() : st.section === "community" ? viewCommunity() : '<div class="ad-wrap"><div>' + viewList() + "</div>" + viewDetail() + "</div>") + "</div>";
     if (keepSearch) { var q = root.querySelector('input[name="q"]'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
     if (keepNote) { var n = root.querySelector('textarea[name="note"]'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }
+    if (keepSel) {
+      var el = keepSel.indexOf("fbresp:") === 0 ? root.querySelector('[data-fbresp="' + keepSel.slice(7) + '"]') : document.getElementById(keepSel);
+      if (el) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch (e2) {} }
+    }
   }
 
   var searchTimer = null;
   root.addEventListener("input", function (e) {
     if (e.target.name === "key") st.key = e.target.value;
     if (e.target.name === "note") st.note = e.target.value;
+    if (e.target.id === "cm-wa" || e.target.id === "cm-welcome" || e.target.id === "cm-ins") { st.cm.form[e.target.name] = e.target.value; st.cm.notice = ""; if (st.cm.fields[e.target.name]) { delete st.cm.fields[e.target.name]; } return; }
+    var fr = e.target.getAttribute && e.target.getAttribute("data-fbresp");
+    if (fr) { var it = st.fb.list.find(function (x) { return x.id === fr; }); var dd = st.fb.drafts[fr] || (st.fb.drafts[fr] = { status: it.status, response: it.response || "" }); dd.response = e.target.value; var btn = root.querySelector('[data-fbsave="' + fr + '"]'); if (btn) btn.disabled = dd.status === it.status && (dd.response || "") === (it.response || ""); return; }
     if (e.target.name === "q") { st.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(loadList, 250); }
+  });
+
+  root.addEventListener("change", function (e) {
+    var id = e.target.getAttribute && e.target.getAttribute("data-fbstatus");
+    if (id) { var it = st.fb.list.find(function (x) { return x.id === id; }); var dd = st.fb.drafts[id] || (st.fb.drafts[id] = { status: it.status, response: it.response || "" }); dd.status = e.target.value; render(); return; }
+    if (e.target.hasAttribute && e.target.hasAttribute("data-fbcat")) { st.fb.category = e.target.value; loadFeedback(); }
   });
 
   root.addEventListener("click", async function (e) {
     var t;
+    if ((t = e.target.closest("[data-section]"))) {
+      st.section = t.getAttribute("data-section"); st.error = ""; st.notice = "";
+      if (st.section === "feedback") loadFeedback();
+      else if (st.section === "community" && !st.cm.loaded) loadSettings();
+      render(); return;
+    }
+    if ((t = e.target.closest("[data-fbfilter]"))) { st.fb.filter = t.getAttribute("data-fbfilter"); loadFeedback(); return; }
+    if ((t = e.target.closest("[data-fbsave]"))) {
+      var fid = t.getAttribute("data-fbsave");
+      var draft = st.fb.drafts[fid]; if (!draft) return;
+      st.fb.saving = fid; st.error = ""; st.notice = ""; render();
+      var sr = await api("/api/admin/beta/feedback/" + fid, { method: "POST", body: { status: draft.status, response: draft.response } });
+      st.fb.saving = "";
+      if (sr.status === 401) { st.auth = "out"; render(); return; }
+      if (!sr.ok) { st.error = sr.data.error || "Couldn't save."; render(); return; }
+      delete st.fb.drafts[fid];
+      st.notice = "Saved. The creator can see the new status" + (sr.data.feedback.response ? " and your reply." : ".");
+      loadFeedback(); return;
+    }
+    if (e.target.closest('[data-act="fb-reload"]')) { loadFeedback(); return; }
+    if (e.target.closest('[data-act="cm-reload"]')) { loadSettings(); return; }
     if ((t = e.target.closest("[data-filter]"))) { st.filter = t.getAttribute("data-filter"); loadList(); return; }
     if ((t = e.target.closest(".ad-row"))) {
       var id = t.getAttribute("data-id");
       st.selected = id; st.error = ""; st.notice = ""; st.note = "";
       if (!st.issued || st.issued.id !== id) st.issued = null;
       st.detail = st.list.find(function (a) { return a.id === id; }) || null;
+      if (st.detail && (st.detail.status === "active" || st.detail.status === "registered")) loadActivity(id);
       render(); return;
     }
     if ((t = e.target.closest("[data-status]"))) {
@@ -259,7 +393,7 @@
     }
     if ((t = e.target.closest('[data-act="copy"]'))) { copy(st.issued && st.issued.code, "Code copied."); return; }
     if ((t = e.target.closest('[data-act="copy-link"]'))) { copy(t.getAttribute("data-link"), "Sign-up link copied."); return; }
-    if (e.target.closest('[data-act="reload"]')) { loadList(); return; }
+    if (e.target.closest('[data-act="reload"]')) { if (st.section === "feedback") loadFeedback(); else if (st.section === "community") loadSettings(); else loadList(); return; }
     if (e.target.closest('[data-act="logout"]')) { sessionStorage.removeItem(KEY_STORE); st.auth = "out"; st.list = []; st.detail = null; st.selected = null; st.issued = null; render(); return; }
   });
 
@@ -284,6 +418,18 @@
       sessionStorage.setItem(KEY_STORE, st.key.trim());
       st.key = ""; st.loginError = ""; st.auth = "checking"; render();
       checkSession(); return;
+    }
+    if (e.target.id === "f-community") {
+      st.cm.saving = true; st.cm.error = ""; st.cm.notice = ""; st.cm.fields = {}; render();
+      var cr = await api("/api/admin/beta/settings", { method: "POST", body: st.cm.form });
+      st.cm.saving = false;
+      if (cr.status === 401) { st.auth = "out"; render(); return; }
+      if (!cr.ok) { st.cm.error = cr.data.error || "Couldn't save."; st.cm.fields = cr.data.fields || {}; render(); return; }
+      var x = cr.data.settings;
+      st.cm.form = { whatsappUrl: x.whatsappUrl || "", welcome: x.welcome || "", instructions: x.instructions || "" };
+      st.cm.updatedAt = x.updatedAt; st.cm.updatedBy = x.updatedBy;
+      st.cm.notice = "Saved. Beta creators see the changes the next time they open Community.";
+      render(); return;
     }
     if (e.target.id === "f-search") { clearTimeout(searchTimer); loadList(); return; }
     if (e.target.id === "f-note") {

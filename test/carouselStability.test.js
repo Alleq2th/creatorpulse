@@ -68,6 +68,6 @@ test('carousel theme gallery explains it applies across all slides', () => {
 });
 
 test('mobile clients refresh the updated editor and offline cache', () => {
-  assert.match(html, /core\.js\?v=74/);
-  assert.match(sw, /creatorpulse-v60/);
+  assert.match(html, /core\.js\?v=75/);
+  assert.match(sw, /creatorpulse-v61/);
 });

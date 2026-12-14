@@ -8,6 +8,11 @@
 // Signed-in creator (Authorization: Bearer <token>):
 //   GET  /api/beta/me                 beta status and days left
 //   POST /api/beta/activate           start the 30 days
+//   GET  /api/beta/dashboard          programme progress and real activity
+//   POST /api/beta/activity           { type: "session" } a creation session
+//   GET  /api/beta/feedback           this creator's feedback, newest first
+//   POST /api/beta/feedback           submit feedback (optional attachments)
+//   GET  /api/beta/community          welcome, instructions, WhatsApp link
 // Admin (lib/adminAuth.js):
 //   GET  /api/admin/beta/session
 //   GET  /api/admin/beta/applications[?status=&q=]
@@ -16,12 +21,18 @@
 //   POST /api/admin/beta/applications/:id/invite   { send?: boolean }  new code, emailed unless send:false
 //   GET  /api/admin/beta/email                     is automatic invitation email set up?
 //   POST /api/admin/beta/applications/:id/notes    { text }
+//   GET  /api/admin/beta/applications/:id/activity testing progress
+//   GET  /api/admin/beta/feedback[?status=&category=]
+//   POST /api/admin/beta/feedback/:id              { status?, response? }
+//   GET  /api/admin/beta/settings
+//   POST /api/admin/beta/settings                  { whatsappUrl?, welcome?, instructions? }
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 const { createBetaService, BetaError, NICHES, CONTENT_TYPES, POSTING_FREQUENCIES, BETA_DAYS } = require("../services/betaProgramme");
 const { requireAdmin } = require("../lib/adminAuth");
 const { createMailer } = require("../lib/inviteMailer");
 const { getAuthedUser } = require("../lib/requestAuth");
+const dash = require("../services/betaDashboard");
 
 let rateLimit = null;
 try { rateLimit = require("express-rate-limit"); } catch (_) {}
@@ -68,6 +79,11 @@ function createBetaRouter(opts = {}) {
     if (!db) throw new BetaError(503, "The beta programme isn't available right now (database not configured).", "NOT_CONFIGURED");
     return createBetaService({ db, authDb: getAuthDb(), now, mailer, appUrl: appUrlFor(req) });
   }
+  function dashService() {
+    const db = getDb();
+    if (!db) throw new BetaError(503, "The beta programme isn't available right now (database not configured).", "NOT_CONFIGURED");
+    return dash.createBetaDashboardService({ db, now });
+  }
   function publicEmailStatus() {
     const st = mailer.status();
     return st.configured
@@ -75,7 +91,7 @@ function createBetaRouter(opts = {}) {
       : { configured: false, problem: st.problem || "Automatic email is not set up." };
   }
   function fail(res, e) {
-    if (e instanceof BetaError) return res.status(e.status).json({ error: e.message, code: e.code, ...(e.fields ? { fields: e.fields } : {}) });
+    if (e instanceof BetaError || e instanceof dash.DashError) return res.status(e.status).json({ error: e.message, code: e.code, ...(e.fields ? { fields: e.fields } : {}) });
     console.error("[beta]", e && (e.message || e));
     return res.status(500).json({ error: "Something went wrong. Please try again." });
   }
@@ -108,6 +124,7 @@ function createBetaRouter(opts = {}) {
     const b = req.body || {};
     const out = await service().register({ code: b.code, password: b.password, name: b.name });
     const s = out.session;
+    if (s && s.user) dashService().recordEvent(s.user.id, { type: "login" }).catch(() => {});
     res.status(201).json({
       ok: true,
       beta: out.application,
@@ -136,6 +153,43 @@ function createBetaRouter(opts = {}) {
     res.json({ ok: true, beta: await service().activate(user.id) });
   }));
 
+  // ── Creator dashboard ──────────────────────────────────────────────────────
+  router.get("/beta/dashboard", wrap(async (req, res) => {
+    const user = await creator(req);
+    res.json({
+      dashboard: await dashService().dashboard(user),
+      options: {
+        categories: dash.FEEDBACK_CATEGORIES,
+        statuses: dash.FEEDBACK_STATUSES,
+        relatedFeatures: dash.RELATED_FEATURES,
+        maxAttachments: dash.MAX_ATTACHMENTS,
+      },
+    });
+  }));
+  // The app reports that the creator opened the content creation workflow.
+  // Only "session" can be reported this way: logins and generations are
+  // recorded by the server itself, so they can't be faked from the browser.
+  router.post("/beta/activity", wrap(async (req, res) => {
+    const user = await creator(req);
+    const type = String((req.body && req.body.type) || "");
+    if (type !== "session") throw new BetaError(400, "Only creation sessions can be reported.", "VALIDATION");
+    const out = await dashService().recordEvent(user.id, { type: "session" });
+    res.json({ ok: true, recorded: !!(out && out.recorded) });
+  }));
+  router.get("/beta/feedback", wrap(async (req, res) => {
+    const user = await creator(req);
+    res.json({ feedback: await dashService().listFeedback(user.id) });
+  }));
+  const feedbackLimiter = limiter({ windowMs: 60 * 60 * 1000, max: opts.feedbackLimit || 30, message: { error: "That's a lot of feedback in one hour. Try again a little later." } });
+  router.post("/beta/feedback", feedbackLimiter, wrap(async (req, res) => {
+    const user = await creator(req);
+    res.status(201).json({ ok: true, feedback: await dashService().submitFeedback(user.id, req.body) });
+  }));
+  router.get("/beta/community", wrap(async (req, res) => {
+    const user = await creator(req);
+    res.json({ community: await dashService().creatorCommunity(user.id) });
+  }));
+
   // ── Admin ────────────────────────────────────────────────────────────────
   const admin = requireAdmin(getDb, env);
   router.get("/admin/beta/session", admin, (req, res) => res.json({ ok: true, admin: req.admin.label, email: publicEmailStatus() }));
@@ -154,6 +208,24 @@ function createBetaRouter(opts = {}) {
   }));
   router.post("/admin/beta/applications/:id/notes", admin, wrap(async (req, res) => {
     res.json({ application: await service().addNote(idParam(req), req.body && req.body.text, req.admin.label) });
+  }));
+
+  router.get("/admin/beta/applications/:id/activity", admin, wrap(async (req, res) => {
+    res.json({ activity: await dashService().adminActivity(idParam(req)) });
+  }));
+  router.get("/admin/beta/feedback", admin, wrap(async (req, res) => {
+    const out = await dashService().adminListFeedback({ status: req.query.status, category: req.query.category });
+    res.json({ ...out, categories: dash.FEEDBACK_CATEGORIES, statuses: dash.FEEDBACK_STATUSES });
+  }));
+  router.post("/admin/beta/feedback/:id", admin, wrap(async (req, res) => {
+    if (!UUID_RE.test(String(req.params.id || ""))) throw new BetaError(404, "Feedback not found.", "NOT_FOUND");
+    res.json({ feedback: await dashService().adminUpdateFeedback(req.params.id, req.body, req.admin.label) });
+  }));
+  router.get("/admin/beta/settings", admin, wrap(async (req, res) => {
+    res.json({ settings: await dashService().adminSettings() });
+  }));
+  router.post("/admin/beta/settings", admin, wrap(async (req, res) => {
+    res.json({ settings: await dashService().saveSettings(req.body, req.admin.label) });
   }));
 
   return router;

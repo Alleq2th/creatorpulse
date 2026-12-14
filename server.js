@@ -149,6 +149,12 @@ app.use(express.json({ limit: "12mb" }));
 // without hunting through this whole file. Mounted AFTER express.json() —
 // mounting before the body-parser meant req.body was always undefined here,
 // which crashed the whole server on any POST to these routes.
+// 30-Day Beta usage tracking. Watches the EXISTING generation endpoints and
+// records a generation for beta creators once a result has been sent; it
+// never changes what those endpoints return. Must come before the routers.
+const betaTracker = require("./lib/betaTracking").createBetaTracker();
+app.post("/api/generate-cards", betaTracker.trackGeneration("Graphics"));
+app.post("/api/generate-image", betaTracker.trackGeneration("Image"));
 app.use("/api", require("./routes/digest"));
 app.use("/api", require("./routes/push"));
 app.use("/api", require("./routes/uniqueness"));
@@ -380,6 +386,7 @@ app.post("/api/auth/login", async (req, res) => {
   try {
     const { data, error } = await supabase.auth.signInWithPassword({ email, password });
     if (error) return handleAuthError(res, error, "login");
+    if (data.user?.id) betaTracker.recordLogin(data.user.id);
     const meta = data.user?.user_metadata || {};
     res.json({
       token: data.session?.access_token,
@@ -1637,7 +1644,7 @@ const TONE_PROMPTS = {
 const { checkLimitMiddleware, recordUsage } = require("./services/usageLimits");
 const { fetch2026WebContext } = require("./services/liveIntelligence");
 
-app.post("/api/generate", heavyLimiter, checkLimitMiddleware("scripts"), async (req, res) => {
+app.post("/api/generate", heavyLimiter, checkLimitMiddleware("scripts"), betaTracker.trackGeneration("Script"), async (req, res) => {
   const { system, user, tone, niche, topic } = req.body || {};
   let web2026Context = "";
   try {
