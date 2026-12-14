@@ -1,5 +1,20 @@
 const SUPPORT_EMAIL = "sportsguycollabs@gmail.com";
 
+// 30-Day Creator Beta status, only for accounts that joined through the beta.
+function profileBetaCard(){
+  const b = S.beta;
+  if(!b) return "";
+  if(b.status === "registered"){
+    return `<div class="pf-beta"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Ready to activate</div><div class="pf-beta-s">Your ${b.betaDays||30} days start when you activate.</div><a class="pf-beta-btn" href="beta/register.html">Activate my beta</a></div>`;
+  }
+  if(b.status !== "active") return "";
+  if(b.betaStatus === "expired"){
+    return `<div class="pf-beta ended"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Your beta has ended</div><div class="pf-beta-s">Ended ${esc(new Date(b.expiresAt).toLocaleDateString())}. Thanks for testing CreatorPulse.</div></div>`;
+  }
+  const pct = Math.max(0, Math.min(100, Math.round((b.remainingDays / (b.betaDays||30)) * 100)));
+  return `<div class="pf-beta"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">${b.remainingDays} ${b.remainingDays===1?"day":"days"} left</div><div class="pf-beta-bar"><span style="width:${pct}%"></span></div><div class="pf-beta-s">Ends ${esc(new Date(b.expiresAt).toLocaleDateString())}</div></div>`;
+}
+
 function pageProfile(){
   const u = S.user || {};
   const name = u.name || "You";
@@ -51,6 +66,8 @@ function pageProfile(){
       <div class="pf-email">${esc(u.email||"")}</div>
       ${primaryNiche ? `<div class="pf-tagline">${esc(primaryNiche)} creator${activePlats.length?` · ${activePlats.length} platform${activePlats.length>1?'s':''}`:''}</div>` : ""}
     </div>
+
+    ${profileBetaCard()}
 
     <!-- CREATOR SETUP — how CreatorPulse is configured, not just a tag dump -->
     <div class="pf-section-hd">Creator Setup</div>

@@ -156,6 +156,15 @@ app.use("/api", require("./routes/image"));
 app.use("/api", require("./routes/cards"));
 app.use("/api", require("./routes/stockphoto"));
 app.use("/api", require("./routes/usage"));
+// 30-Day Creator Beta Programme: applications, admin review, invitation
+// codes, registration and the 30-day window. See routes/beta.js.
+app.use("/api", require("./routes/beta")());
+// Short, shareable addresses for the beta pages. Redirects (rather than
+// serving the file here) keep each page's relative links working, and keep
+// the same pages working on static hosts that only have the .html files.
+app.get(["/beta", "/beta/"], (_req, res) => res.redirect(302, "/beta/apply.html"));
+app.get("/beta/register", (req, res) => res.redirect(302, "/beta/register.html" + (req.query.code ? `?code=${encodeURIComponent(String(req.query.code).slice(0, 40))}` : "")));
+app.get(["/admin/beta", "/admin/beta/"], (_req, res) => res.redirect(302, "/beta/admin.html"));
 
 // Shared, alias-aware key resolution for stock photos. Read here (not inline
 // against process.env) so /api/health can never report a provider as missing
@@ -292,6 +301,8 @@ app.get("/api/health", (_req, res) => {
       pexels: !!stockPhoto.pexelsKey(),
       stockPhotos: !!(stockPhoto.unsplashKey() || stockPhoto.pexelsKey()),
       adminKey: !!process.env.ADMIN_KEY,
+      // Signed-in admins for the beta review screen (comma-separated emails).
+      adminEmails: !!String(process.env.ADMIN_EMAILS || "").trim(),
       // Public anon key. Without it /api/auth/reset-password answers 503, so
       // the password-reset flow silently cannot complete -- worth surfacing.
       supabaseAnon: !!process.env.SUPABASE_ANON_KEY,

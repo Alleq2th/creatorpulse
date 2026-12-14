@@ -88,7 +88,7 @@ describe("Payload Sanitization & Story Image Guarantees", () => {
   it("script version in index.html and cache version in sw.js are bumped", () => {
     const indexHtml = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
     const swJs = fs.readFileSync(path.join(__dirname, "../public/sw.js"), "utf8");
-    assert.ok(indexHtml.includes("core\.js\?v=73"), "index.html must reference core\.js\?v=73");
-    assert.ok(swJs.includes('const CACHE_NAME = "creatorpulse-v59";'), "sw.js cache must be bumped to creatorpulse-v59");
+    assert.ok(indexHtml.includes("core\.js\?v=74"), "index.html must reference core\.js\?v=74");
+    assert.ok(swJs.includes('const CACHE_NAME = "creatorpulse-v60";'), "sw.js cache must be bumped to creatorpulse-v60");
   });
 });

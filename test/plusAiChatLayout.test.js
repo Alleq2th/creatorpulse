@@ -66,5 +66,5 @@ test("the stylesheet is linked and the scripts are cache-busted", () => {
   const idx = read("index.html");
   assert.match(idx, /plus-ai\/plus-ai\.css\?v=\d+/);
   assert.match(idx, /plus-ai\/ui\.js\?v=31/);
-  assert.match(read("sw.js"), /creatorpulse-v59/);
+  assert.match(read("sw.js"), /creatorpulse-v60/);
 });

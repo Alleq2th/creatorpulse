@@ -1095,7 +1095,7 @@ async function loadAgendaSchedule(){
     if(successful.length){ S.agendaSchedule = successful.flatMap(r => r.posts); cleanupPendingSchedule(); render(); }
   } catch(e){}
 }
-async function bootApp(){ render(); cpSyncUsage(); ariaAnnounceBackend(); loadTrends(); loadNotifs(); loadSchedule(); loadSaved(); loadDigest(); loadAgendaSchedule(); flushOutbox(); startGlobalTimer(); initPush(); }
+async function bootApp(){ render(); cpSyncUsage(); ariaAnnounceBackend(); loadTrends(); loadNotifs(); loadSchedule(); loadSaved(); loadDigest(); loadAgendaSchedule(); flushOutbox(); startGlobalTimer(); initPush(); loadBetaStatus(); }
 
 // ─── PUSH NOTIFICATIONS ─────────────────────────────────────────────────────
 // Public key only — safe to embed client-side. Must match VAPID_PUBLIC_KEY on the server.
@@ -1447,6 +1447,16 @@ async function loadSchedule(){
     // nothing was actually wrong with that data.
     if(Array.isArray(d.posts)){ S.schedule = d.posts; cleanupPendingSchedule(); render(); }
   }catch(e){}
+}
+// 30-Day Creator Beta: is this account in the beta, and how many days are
+// left? Shown on Profile. Regular accounts just get { beta: null }.
+async function loadBetaStatus(){
+  if(!S.token) return;
+  try {
+    const d = await api("/api/beta/me", { headers: { Authorization: "Bearer " + S.token } });
+    S.beta = (d && d.beta) || null;
+    if(S.tab === 'profile') render();
+  } catch(e){}
 }
 async function loadSaved(){ if(!S.token) return; try{ const d = await api(`/api/saved-posts?token=${S.token}`); S.saved = d.posts||[]; render(); }catch(e){} }
 
@@ -4806,7 +4816,19 @@ function renderAuth(){
     <div class="auth-switch">${isLogin?"New here?":"Already have an account?"} <a onclick="S.authTab='${isLogin?'signup':'login'}'; S.authErr=''; S.authMsg=''; render()">${isLogin?"Create one":"Sign in"}</a></div>`;
   }
 
-  document.getElementById("root").innerHTML = `<div class="auth-wrap"><div class="auth-inner">${head}${body}</div></div>`;
+  // Option B: the 30-Day Creator Beta. Shown under the regular sign-in and
+  // sign-up forms (Option A, unchanged above) as a clearly separate path.
+  const beta = (tab === "login" || tab === "signup") ? `
+    <div class="auth-or" role="separator"><span>or</span></div>
+    <div class="auth-beta">
+      <div class="auth-beta-kicker">30-Day Creator Beta</div>
+      <div class="auth-beta-title">Apply for Creator Demo Access</div>
+      <div class="auth-beta-sub">Get 30 days of full access. Your days start when you activate, not when you apply.</div>
+      <a class="btn auth-beta-cta" href="beta/apply.html">Apply for Demo Access</a>
+      <a class="auth-beta-code" href="beta/register.html">Have an invitation code? Join the beta</a>
+    </div>` : "";
+
+  document.getElementById("root").innerHTML = `<div class="auth-wrap"><div class="auth-inner">${head}${body}</div>${beta ? `<div class="auth-inner auth-inner-beta">${beta}</div>` : ""}</div>`;
 }
 
 function renderOnboard(){
