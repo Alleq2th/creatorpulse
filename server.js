@@ -303,6 +303,8 @@ app.get("/api/health", (_req, res) => {
       adminKey: !!process.env.ADMIN_KEY,
       // Signed-in admins for the beta review screen (comma-separated emails).
       adminEmails: !!String(process.env.ADMIN_EMAILS || "").trim(),
+      // Automatic beta invitation emails (EMAIL_PROVIDER / EMAIL_API_KEY / EMAIL_FROM).
+      inviteEmail: require("./lib/inviteMailer").mailerStatus(process.env).configured,
       // Public anon key. Without it /api/auth/reset-password answers 503, so
       // the password-reset flow silently cannot complete -- worth surfacing.
       supabaseAnon: !!process.env.SUPABASE_ANON_KEY,

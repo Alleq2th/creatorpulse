@@ -77,3 +77,22 @@ services:
       # -- Admin ------------------------------------------------------------
       - key: ADMIN_KEY
         sync: false
+      # Optional: signed-in admins for /admin/beta (comma-separated emails).
+      - key: ADMIN_EMAILS
+        sync: false
+
+      # -- Beta invitation emails (optional) --------------------------------
+      # EMAIL_PROVIDER is one of: resend, sendgrid, brevo, postmark.
+      # EMAIL_FROM must be a sender verified with that provider, e.g.
+      # "CreatorPulse <beta@yourdomain.com>".
+      - key: EMAIL_PROVIDER
+        sync: false
+      - key: EMAIL_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: EMAIL_REPLY_TO
+        sync: false
+      # Public app address for the sign-up link; falls back to FRONTEND_URL.
+      - key: APP_URL
+        sync: false

@@ -13,12 +13,14 @@
 //   GET  /api/admin/beta/applications[?status=&q=]
 //   GET  /api/admin/beta/applications/:id
 //   POST /api/admin/beta/applications/:id/status   { status }
-//   POST /api/admin/beta/applications/:id/invite
+//   POST /api/admin/beta/applications/:id/invite   { send?: boolean }  new code, emailed unless send:false
+//   GET  /api/admin/beta/email                     is automatic invitation email set up?
 //   POST /api/admin/beta/applications/:id/notes    { text }
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 const { createBetaService, BetaError, NICHES, CONTENT_TYPES, POSTING_FREQUENCIES, BETA_DAYS } = require("../services/betaProgramme");
 const { requireAdmin } = require("../lib/adminAuth");
+const { createMailer } = require("../lib/inviteMailer");
 const { getAuthedUser } = require("../lib/requestAuth");
 
 let rateLimit = null;
@@ -44,15 +46,33 @@ function createBetaRouter(opts = {}) {
   const getAuthDb = opts.getAuthDb || (() => { if (!getAuthDb._c) getAuthDb._c = defaultAuthClient(); return getAuthDb._c; });
   const now = opts.now;
   const env = opts.env || process.env;
+  const mailer = opts.mailer || createMailer({ env });
   const router = express.Router();
+
+  // Public address for the sign-up link in invitation emails. APP_URL wins,
+  // then FRONTEND_URL, then the address the admin is using right now.
+  function appUrlFor(req) {
+    const configured = String(env.APP_URL || env.FRONTEND_URL || "").trim();
+    if (/^https?:\/\//i.test(configured)) return configured;
+    const host = req && req.get && req.get("host");
+    if (!host) return "";
+    const proto = String((req.get("x-forwarded-proto") || req.protocol || "https")).split(",")[0].trim();
+    return `${proto}://${host}`;
+  }
 
   const applyLimiter = limiter({ windowMs: 60 * 60 * 1000, max: opts.applyLimit || 8, message: { error: "Too many applications from this connection. Try again in an hour." } });
   const codeLimiter = limiter({ windowMs: 15 * 60 * 1000, max: opts.codeLimit || 20, message: { error: "Too many code attempts. Try again in 15 minutes." } });
 
-  function service() {
+  function service(req) {
     const db = getDb();
     if (!db) throw new BetaError(503, "The beta programme isn't available right now (database not configured).", "NOT_CONFIGURED");
-    return createBetaService({ db, authDb: getAuthDb(), now });
+    return createBetaService({ db, authDb: getAuthDb(), now, mailer, appUrl: appUrlFor(req) });
+  }
+  function publicEmailStatus() {
+    const st = mailer.status();
+    return st.configured
+      ? { configured: true, provider: st.providerLabel || st.provider, from: st.from }
+      : { configured: false, problem: st.problem || "Automatic email is not set up." };
   }
   function fail(res, e) {
     if (e instanceof BetaError) return res.status(e.status).json({ error: e.message, code: e.code, ...(e.fields ? { fields: e.fields } : {}) });
@@ -118,7 +138,8 @@ function createBetaRouter(opts = {}) {
 
   // ── Admin ────────────────────────────────────────────────────────────────
   const admin = requireAdmin(getDb, env);
-  router.get("/admin/beta/session", admin, (req, res) => res.json({ ok: true, admin: req.admin.label }));
+  router.get("/admin/beta/session", admin, (req, res) => res.json({ ok: true, admin: req.admin.label, email: publicEmailStatus() }));
+  router.get("/admin/beta/email", admin, (req, res) => res.json(publicEmailStatus()));
   router.get("/admin/beta/applications", admin, wrap(async (req, res) => {
     res.json(await service().listApplications({ status: req.query.status, q: req.query.q }));
   }));
@@ -126,10 +147,10 @@ function createBetaRouter(opts = {}) {
     res.json({ application: await service().getApplication(idParam(req)) });
   }));
   router.post("/admin/beta/applications/:id/status", admin, wrap(async (req, res) => {
-    res.json(await service().setStatus(idParam(req), String((req.body && req.body.status) || ""), req.admin.label));
+    res.json(await service(req).setStatus(idParam(req), String((req.body && req.body.status) || ""), req.admin.label));
   }));
   router.post("/admin/beta/applications/:id/invite", admin, wrap(async (req, res) => {
-    res.json(await service().regenerateInvite(idParam(req)));
+    res.json(await service(req).regenerateInvite(idParam(req), { send: !(req.body && req.body.send === false) }));
   }));
   router.post("/admin/beta/applications/:id/notes", admin, wrap(async (req, res) => {
     res.json({ application: await service().addNote(idParam(req), req.body && req.body.text, req.admin.label) });

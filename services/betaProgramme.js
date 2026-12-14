@@ -7,6 +7,7 @@
 // through createBetaService(), so routes/beta.js stays thin and the whole flow
 // can be tested with an in-memory stand-in for Supabase.
 const crypto = require("crypto");
+const { buildInviteEmail } = require("../lib/inviteMailer");
 
 const TABLE = "beta_applications";
 const BETA_DAYS = 30;
@@ -29,7 +30,11 @@ const ADMIN_TRANSITIONS = {
 };
 
 // Columns an admin screen may see. invite_code_hash is never sent anywhere.
-const ADMIN_COLUMNS = "id,created_at,updated_at,full_name,email,country,tiktok_username,other_social,niche,niche_other,content_type,posting_frequency,motivation,status,reviewed_at,reviewed_by,notes,invite_code_hint,invite_created_at,invite_expires_at,user_id,registered_at,activated_at,expires_at";
+const ADMIN_COLUMNS = "id,created_at,updated_at,full_name,email,country,tiktok_username,other_social,niche,niche_other,content_type,posting_frequency,motivation,status,reviewed_at,reviewed_by,notes,invite_code_hint,invite_created_at,invite_expires_at,invite_email_status,invite_email_sent_at,invite_email_last_attempt_at,invite_email_attempts,invite_email_error,invite_email_provider,user_id,registered_at,activated_at,expires_at";
+
+// Invitation email delivery states (invite_email_status).
+const EMAIL_STATUSES = ["sending", "sent", "failed", "not_configured"];
+const EMAIL_RESET = { invite_email_status: null, invite_email_sent_at: null, invite_email_last_attempt_at: null, invite_email_attempts: 0, invite_email_error: null, invite_email_provider: null, invite_email_message_id: null };
 
 class BetaError extends Error {
   constructor(status, message, code) {
@@ -156,7 +161,13 @@ function isEmailTaken(error) {
 //             session, so signing a creator in can never change whose rights
 //             the service-role client runs with.
 //   now     - clock, for tests
-function createBetaService({ db, authDb, now = () => Date.now() }) {
+// mailer: lib/inviteMailer.js createMailer() (optional). appUrl: public base
+// address for the sign-up link in the email.
+function emailSummary(row) {
+  return { status: row.invite_email_status || null, sentAt: row.invite_email_sent_at || null, error: row.invite_email_error || null, attempts: Number(row.invite_email_attempts) || 0 };
+}
+
+function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, appUrl = "" }) {
   if (!db) throw new Error("createBetaService needs a Supabase client");
   const signer = authDb || db;
   const iso = (ms) => new Date(ms).toISOString();
@@ -203,6 +214,40 @@ function createBetaService({ db, authDb, now = () => Date.now() }) {
         invite_expires_at: iso(t + INVITE_VALID_DAYS * DAY_MS),
       },
     };
+  }
+
+  function signupLink(code) {
+    const base = String(appUrl || "").trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(base)) return null;
+    return `${base}/beta/register?code=${encodeURIComponent(code)}`;
+  }
+
+  // Email the code that was just issued. Never throws: the approval has
+  // already been saved, so a provider problem is recorded on the application
+  // (and shown to the admin, who still has the code to share by hand).
+  // Every write is tied to this code's hash, so a slow send for an old code
+  // can never overwrite the status of a newer one.
+  async function deliverInvite(row, code) {
+    const hash = hashInviteCode(code);
+    const t = now();
+    const tied = (patch) => db.from(TABLE).update(patch).eq("id", row.id).eq("invite_code_hash", hash).select("*")
+      .then(({ data }) => (data && data[0]) || null, () => null);
+    const st = mailer ? mailer.status() : { configured: false, problem: "Automatic email is not set up." };
+    if (!st.configured) {
+      const saved = await tied({ invite_email_status: "not_configured", invite_email_error: `Automatic email is not set up. ${st.problem || ""}`.trim(), invite_email_last_attempt_at: iso(t) });
+      return saved || row;
+    }
+    const attempts = (Number(row.invite_email_attempts) || 0) + 1;
+    await tied({ invite_email_status: "sending", invite_email_error: null, invite_email_last_attempt_at: iso(t), invite_email_attempts: attempts, invite_email_provider: st.provider });
+    let patch;
+    try {
+      const email = buildInviteEmail({ fullName: row.full_name, code, link: signupLink(code), expiresAt: row.invite_expires_at, betaDays: BETA_DAYS });
+      const sent = await mailer.send({ to: row.email, ...email });
+      patch = { invite_email_status: "sent", invite_email_sent_at: iso(now()), invite_email_error: null, invite_email_message_id: sent.messageId ? String(sent.messageId).slice(0, 200) : null };
+    } catch (e) {
+      patch = { invite_email_status: "failed", invite_email_error: String((e && e.message) || "The email couldn't be sent.").slice(0, 400) };
+    }
+    return (await tied(patch)) || (await getById(row.id)) || row;
   }
 
   // Public: a creator applies.
@@ -262,23 +307,34 @@ function createBetaService({ db, authDb, now = () => Date.now() }) {
       Object.assign(patch, inv.patch);
     } else {
       // Rejecting or reopening withdraws any outstanding code.
-      Object.assign(patch, { invite_code_hash: null, invite_code_hint: null, invite_created_at: null, invite_expires_at: null });
+      Object.assign(patch, { invite_code_hash: null, invite_code_hint: null, invite_created_at: null, invite_expires_at: null }, EMAIL_RESET);
     }
-    const updated = await updateIf(id, row.status, patch);
+    if (nextStatus === "approved") Object.assign(patch, EMAIL_RESET);
+    let updated = await updateIf(id, row.status, patch);
     if (!updated) throw new BetaError(409, "Someone else changed this application. Refresh and try again.", "STALE");
-    return { application: adminView(updated, now()), inviteCode: code };
+    if (code) updated = await deliverInvite(updated, code);
+    return { application: adminView(updated, now()), inviteCode: code, email: emailSummary(updated) };
   }
 
-  // Admin: a fresh code for an approved creator (lost email, expired code).
-  // The previous code stops working immediately.
-  async function regenerateInvite(id) {
+  // Admin: a fresh code for an approved creator (lost or failed email,
+  // expired code), emailed to them unless send is false. Codes are stored
+  // only as a hash, so "resend" always means a new code; the previous one
+  // stops working immediately.
+  async function regenerateInvite(id, { send = true } = {}) {
     const row = await getById(id);
     if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
-    if (row.status !== "approved") throw new BetaError(409, "Codes can only be issued to approved applications.", "BAD_STATUS");
+    if (row.status !== "approved") throw new BetaError(409, "Invitations can only be sent to approved applications.", "BAD_STATUS");
+    if (send && row.invite_email_status === "sending" && row.invite_email_last_attempt_at && now() - new Date(row.invite_email_last_attempt_at).getTime() < 60 * 1000) {
+      throw new BetaError(409, "An invitation email is already being sent. Wait a moment, then refresh.", "SENDING");
+    }
     const inv = invitePatch();
-    const updated = await updateIf(id, "approved", inv.patch);
+    let updated = await updateIf(id, "approved", { ...inv.patch, ...(send ? {} : { invite_email_status: null, invite_email_error: null }) });
     if (!updated) throw new BetaError(409, "Someone else changed this application. Refresh and try again.", "STALE");
-    return { application: adminView(updated, now()), inviteCode: inv.code };
+    if (send) updated = await deliverInvite(updated, inv.code);
+    return { application: adminView(updated, now()), inviteCode: inv.code, email: emailSummary(updated) };
+  }
+  function emailStatus() {
+    return mailer ? mailer.status() : { configured: false, problem: "Automatic email is not set up." };
   }
 
   async function addNote(id, text, adminLabel) {
@@ -385,11 +441,13 @@ function createBetaService({ db, authDb, now = () => Date.now() }) {
     return betaSummary(await getByUser(userId), now());
   }
 
-  return { submitApplication, listApplications, getApplication, setStatus, regenerateInvite, addNote, validateInvite, register, activate, statusForUser };
+  return { submitApplication, listApplications, getApplication, setStatus, regenerateInvite, emailStatus, addNote, validateInvite, register, activate, statusForUser };
 }
 
 module.exports = {
   createBetaService,
+  emailSummary,
+  EMAIL_STATUSES,
   validateApplication,
   generateInviteCode,
   normalizeInviteCode,
