@@ -12,6 +12,14 @@ function createFakeSupabase() {
   const OPEN = ["pending", "approved", "registered", "active"];
 
   function violates(table, row, selfId) {
+    if (table === "beta_daily_progress") {
+      for (const r of tables[table]) if (r !== row && r.application_id === row.application_id && r.day_number === row.day_number) return "beta_daily_progress_pkey";
+      return null;
+    }
+    if (table === "beta_settings") {
+      for (const r of tables[table]) if (r !== row && r.key === row.key) return "beta_settings_pkey";
+      return null;
+    }
     if (table !== "beta_applications") return null;
     for (const r of tables[table]) {
       if (r.id === selfId) continue;
@@ -37,6 +45,7 @@ function createFakeSupabase() {
       select(cols) { if (st.op === "select") st.cols = cols || "*"; else st.returning = cols || "*"; return b; },
       insert(row) { st.op = "insert"; st.payload = row; return b; },
       update(patch) { st.op = "update"; st.payload = patch; return b; },
+      upsert(rows, opts) { st.op = "upsert"; st.payload = Array.isArray(rows) ? rows : [rows]; st.onConflict = (opts && opts.onConflict) || "id"; return b; },
       eq(c, v) { st.filters.push((r) => r[c] === v); return b; },
       in(c, arr) { st.filters.push((r) => arr.includes(r[c])); return b; },
       is(c, v) { st.filters.push((r) => (r[c] === undefined ? null : r[c]) === v); return b; },
@@ -48,8 +57,19 @@ function createFakeSupabase() {
     };
     function run() {
       const rows = tables[table];
+      if (st.op === "upsert") {
+        const keys = st.onConflict.split(",").map((k) => k.trim());
+        const out = [];
+        for (const p of st.payload) {
+          const hit = rows.find((r) => keys.every((k) => r[k] === p[k]));
+          if (hit) Object.assign(hit, p); else rows.push({ ...p });
+          out.push({ ...(hit || p) });
+        }
+        return { data: out, error: null };
+      }
       if (st.op === "insert") {
-        const row = { id: crypto.randomUUID(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), notes: [], status: "pending", ...st.payload };
+        const defaults = table === "beta_applications" ? { notes: [], status: "pending" } : {};
+        const row = { id: crypto.randomUUID(), created_at: new Date().toISOString(), updated_at: new Date().toISOString(), ...defaults, ...st.payload };
         const v = violates(table, row);
         if (v) return { data: null, error: dupErr(v) };
         rows.push(row);
@@ -109,7 +129,28 @@ function createFakeSupabase() {
     },
   };
 
+  // Private bucket stand-in: upload / remove / createSignedUrl.
+  const files = new Map();
+  const storage = {
+    _files: files,
+    _fail: false,
+    from(bucket) {
+      return {
+        async upload(p, buf, opts) {
+          if (storage._fail) return { data: null, error: { message: "storage down" } };
+          const key = bucket + "/" + p;
+          if (files.has(key)) return { data: null, error: { message: "exists" } };
+          files.set(key, { buf, type: opts && opts.contentType });
+          return { data: { path: p }, error: null };
+        },
+        async remove(paths) { for (const p of paths || []) files.delete(bucket + "/" + p); return { data: [], error: null }; },
+        async createSignedUrl(p, secs) { return files.has(bucket + "/" + p) ? { data: { signedUrl: `https://storage.test/${bucket}/${p}?ttl=${secs}` }, error: null } : { data: null, error: { message: "missing" } }; },
+      };
+    },
+  };
+
   return {
+    storage,
     from: (t) => { if (!tables[t]) tables[t] = []; return builder(t); },
     auth,
     _tables: tables,

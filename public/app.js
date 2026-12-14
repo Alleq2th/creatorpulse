@@ -4,15 +4,16 @@ const SUPPORT_EMAIL = "sportsguycollabs@gmail.com";
 function profileBetaCard(){
   const b = S.beta;
   if(!b) return "";
+  const open = `<button class="pf-beta-btn" onclick="setTab('beta')">Open beta dashboard</button>`;
   if(b.status === "registered"){
-    return `<div class="pf-beta"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Ready to activate</div><div class="pf-beta-s">Your ${b.betaDays||30} days start when you activate.</div><a class="pf-beta-btn" href="beta/register.html">Activate my beta</a></div>`;
+    return `<div class="pf-beta"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Ready to start</div><div class="pf-beta-s">Your ${b.betaDays||30} days start when you begin.</div>${open}</div>`;
   }
   if(b.status !== "active") return "";
   if(b.betaStatus === "expired"){
-    return `<div class="pf-beta ended"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Your beta has ended</div><div class="pf-beta-s">Ended ${esc(new Date(b.expiresAt).toLocaleDateString())}. Thanks for testing CreatorPulse.</div></div>`;
+    return `<div class="pf-beta ended"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Your beta has ended</div><div class="pf-beta-s">Ended ${esc(new Date(b.expiresAt).toLocaleDateString())}. Thanks for testing CreatorPulse.</div>${open}</div>`;
   }
   const pct = Math.max(0, Math.min(100, Math.round((b.remainingDays / (b.betaDays||30)) * 100)));
-  return `<div class="pf-beta"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">${b.remainingDays} ${b.remainingDays===1?"day":"days"} left</div><div class="pf-beta-bar"><span style="width:${pct}%"></span></div><div class="pf-beta-s">Ends ${esc(new Date(b.expiresAt).toLocaleDateString())}</div></div>`;
+  return `<div class="pf-beta"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">${b.remainingDays} ${b.remainingDays===1?"day":"days"} left</div><div class="pf-beta-bar"><span style="width:${pct}%"></span></div><div class="pf-beta-s">Ends ${esc(new Date(b.expiresAt).toLocaleDateString())}</div>${open}</div>`;
 }
 
 function pageProfile(){

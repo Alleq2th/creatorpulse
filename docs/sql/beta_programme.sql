@@ -103,3 +103,91 @@ create trigger beta_applications_touch
 -- except through the server's own checked endpoints.
 alter table public.beta_applications enable row level security;
 revoke all on public.beta_applications from anon, authenticated;
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Beta dashboard, daily testing, feedback centre and community
+-- (services/betaDashboard.js). Added after the first two versions of this
+-- file; everything below is safe to run again and keeps existing data.
+-- ═══════════════════════════════════════════════════════════════════════════
+
+-- Real usage, recorded by the server: logins, content creation sessions and
+-- successful generations from the existing content engine.
+create table if not exists public.beta_activity_events (
+  id             uuid primary key default gen_random_uuid(),
+  created_at     timestamptz not null default now(),
+  application_id uuid not null references public.beta_applications(id) on delete cascade,
+  user_id        uuid not null references auth.users(id) on delete cascade,
+  event_type     text not null check (event_type in ('login','session','generation')),
+  activity_date  date not null,
+  day_number     integer not null check (day_number between 1 and 30),
+  tool           text check (tool is null or char_length(tool) <= 60),
+  template       text check (template is null or char_length(template) <= 80),
+  platform       text check (platform is null or char_length(platform) <= 40),
+  format         text check (format is null or char_length(format) <= 60)
+);
+create index if not exists beta_activity_events_app_created
+  on public.beta_activity_events (application_id, created_at desc);
+create index if not exists beta_activity_events_app_type
+  on public.beta_activity_events (application_id, event_type, created_at desc);
+
+-- One row per completed testing day. The primary key is what makes a day
+-- impossible to complete twice. Only a successful generation creates a row.
+create table if not exists public.beta_daily_progress (
+  application_id uuid not null references public.beta_applications(id) on delete cascade,
+  day_number     integer not null check (day_number between 1 and 30),
+  user_id        uuid not null references auth.users(id) on delete cascade,
+  activity_date  date not null,
+  completed_at   timestamptz not null default now(),
+  first_event_id uuid references public.beta_activity_events(id) on delete set null,
+  primary key (application_id, day_number)
+);
+
+-- Feedback centre.
+create table if not exists public.beta_feedback (
+  id                uuid primary key default gen_random_uuid(),
+  created_at        timestamptz not null default now(),
+  updated_at        timestamptz not null default now(),
+  application_id    uuid not null references public.beta_applications(id) on delete cascade,
+  user_id           uuid not null references auth.users(id) on delete cascade,
+  category          text not null check (category in ('general','bug','feature_request','design','content_quality','missing_feature','performance')),
+  rating            integer not null check (rating between 1 and 5),
+  description       text not null check (char_length(description) between 10 and 4000),
+  related_feature   text not null check (char_length(related_feature) <= 60),
+  attachments       jsonb not null default '[]'::jsonb,  -- [{ path, name, type, size }] in the beta-feedback bucket
+  status            text not null default 'submitted'
+                      check (status in ('submitted','under_review','planned','in_progress','resolved','declined')),
+  status_changed_at timestamptz,
+  admin_response    text check (admin_response is null or char_length(admin_response) <= 2000),
+  updated_by        text
+);
+create index if not exists beta_feedback_app_created on public.beta_feedback (application_id, created_at desc);
+create index if not exists beta_feedback_status_created on public.beta_feedback (status, created_at desc);
+
+drop trigger if exists beta_feedback_touch on public.beta_feedback;
+create trigger beta_feedback_touch
+  before update on public.beta_feedback
+  for each row execute function public.beta_applications_touch();
+
+-- Admin settings, e.g. the WhatsApp group invitation link.
+create table if not exists public.beta_settings (
+  key        text primary key,
+  value      text not null default '',
+  updated_at timestamptz not null default now(),
+  updated_by text
+);
+
+-- Same rule as beta_applications: only the server can read or write these.
+alter table public.beta_activity_events enable row level security;
+alter table public.beta_daily_progress  enable row level security;
+alter table public.beta_feedback        enable row level security;
+alter table public.beta_settings        enable row level security;
+revoke all on public.beta_activity_events from anon, authenticated;
+revoke all on public.beta_daily_progress  from anon, authenticated;
+revoke all on public.beta_feedback        from anon, authenticated;
+revoke all on public.beta_settings        from anon, authenticated;
+
+-- Private storage for feedback screenshots and attachments. The server
+-- uploads them and hands out short-lived links; the bucket is not public.
+insert into storage.buckets (id, name, public, file_size_limit)
+values ('beta-feedback', 'beta-feedback', false, 4194304)
+on conflict (id) do nothing;

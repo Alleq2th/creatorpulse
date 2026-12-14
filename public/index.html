@@ -352,7 +352,7 @@ body{padding-bottom:calc(var(--tab-h) + env(safe-area-inset-bottom));letter-spac
 .pf-beta-s{font-size:12px;opacity:.85;margin-top:4px}
 .pf-beta-bar{height:6px;border-radius:99px;background:rgba(255,255,255,.25);margin-top:10px;overflow:hidden}
 .pf-beta-bar>span{display:block;height:100%;background:#fff;border-radius:99px}
-.pf-beta-btn{display:inline-block;margin-top:10px;background:#fff;color:#1E1C22;border-radius:99px;padding:9px 14px;font-weight:800;font-size:12.5px;text-decoration:none}
+.pf-beta-btn{display:inline-block;border:0;cursor:pointer;font-family:inherit;margin-top:10px;background:#fff;color:#1E1C22;border-radius:99px;padding:9px 14px;font-weight:800;font-size:12.5px;text-decoration:none}
 .auth-beta-code{display:block;text-align:center;margin-top:12px;font-size:12px;font-weight:600;color:#fff;text-decoration:underline;text-decoration-color:rgba(255,255,255,.5);text-underline-offset:3px}
 
 /* onboarding chips — same fix: was white-on-transparent-white for a dark
@@ -2346,6 +2346,7 @@ body{padding-bottom:calc(var(--tab-h) + env(safe-area-inset-bottom));letter-spac
 }
 </style>
 <link rel="stylesheet" href="plus-ai/plus-ai.css?v=1">
+<link rel="stylesheet" href="betaDashboard.css?v=1">
 </head>
 <body>
 
@@ -2502,7 +2503,8 @@ body{padding-bottom:calc(var(--tab-h) + env(safe-area-inset-bottom));letter-spac
 <script src="lib/generationBudget.js?v=1"></script>
 <script src="create/slidePlan.js?v=1"></script>
 <script src="create/textBoxGestures.js?v=1"></script>
-<script src="core.js?v=74"></script>
+<script src="core.js?v=75"></script>
+<script src="betaDashboard.js?v=1"></script>
 <!-- Create flow (spec PART 6). Order matters: flow.js defines the rules,
      steps/review render from it, generate.js wires to the existing pipeline,
      and index.js exposes the handlers the markup calls. All of them load
@@ -2514,7 +2516,7 @@ body{padding-bottom:calc(var(--tab-h) + env(safe-area-inset-bottom));letter-spac
 <script src="create/templateUi.js?v=1"></script>
 <script src="create/generate.js?v=46"></script>
 <script src="create/review.js?v=46"></script>
-<script src="create/index.js?v=46"></script>
+<script src="create/index.js?v=47"></script>
 <script src="lib/studioPerf.js?v=30"></script>
 <script src="studio.js?v=31"></script>
 <!-- Route the Create tab to the spec PART 6 guided flow.
@@ -2531,7 +2533,7 @@ body{padding-bottom:calc(var(--tab-h) + env(safe-area-inset-bottom));letter-spac
       : '<div class="cc-root"><div class="cc-wrap"><p class="cc-empty">Create is loading…</p></div></div>';
   };
 </script>
-<script src="app.js?v=33"></script>
+<script src="app.js?v=34"></script>
 <script>
   if("serviceWorker" in navigator){
     window.addEventListener("load", () => {

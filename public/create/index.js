@@ -105,6 +105,9 @@
   }
 
   /* ── navigation ──────────────────────────────────────────────────────── */
+  window.cpCreateTrackInfo = function () { var st = state, t = null; if (!st) return null; // 30-Day Beta tracking, read-only
+    try { t = st.template && window.CPTemplateEngine && window.CPTemplateEngine.get(st.template); } catch (e) {}
+    return { tool: st.format || null, platform: st.platform || null, format: st.format || null, template: (t && (t.label || t.name)) || st.template || null }; };
   window.cpCreateNext = function () {
     var st = cs();
     // Step 5 is the generate action, not another question.
