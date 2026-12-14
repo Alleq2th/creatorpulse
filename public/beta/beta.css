@@ -120,3 +120,13 @@ a{color:inherit}
 .ad-note p{margin:0;white-space:pre-wrap}
 .ad-empty{padding:30px 16px;text-align:center;color:var(--mu)}
 @media (max-width:900px){.ad-wrap{grid-template-columns:1fr}.ad-detail{position:static}}
+/* Invitation email delivery */
+.ad-banner{margin:14px max(20px,calc((100% - 1240px) / 2)) 0;padding:11px 14px;border-radius:12px;background:color-mix(in srgb,var(--or) 14%,var(--sf));border:1px solid color-mix(in srgb,var(--or) 35%,transparent);font-size:12.5px;line-height:1.5}
+.ad-mail{display:flex;gap:9px;align-items:flex-start;font-size:12.5px;line-height:1.45;margin:0 0 12px;padding:9px 11px;border-radius:10px;background:var(--sf);border:1px solid var(--br)}
+.ad-mail .dot{flex:0 0 8px;height:8px;margin-top:5px;border-radius:50%;background:var(--mu2)}
+.ad-mail.ok .dot{background:var(--ok)}
+.ad-mail.err{border-color:color-mix(in srgb,var(--danger) 40%,transparent);background:color-mix(in srgb,var(--danger) 7%,var(--sf))}
+.ad-mail.err .dot{background:var(--danger)}
+.ad-mail.off .dot{background:var(--or)}
+.ad-tag{display:inline-block;margin-left:6px;padding:2px 7px;border-radius:99px;font:700 10px/1.3 var(--sans);vertical-align:2px;background:var(--tint);color:var(--tint-tx)}
+.ad-tag.err{background:color-mix(in srgb,var(--danger) 14%,var(--sf));color:var(--danger)}

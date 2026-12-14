@@ -14,6 +14,7 @@
     filter: "", q: "", list: [], counts: {}, loading: false, listError: "",
     selected: null, detail: null, busy: "", notice: "", error: "",
     issued: null, // { id, code } shown once after it's generated
+    email: null, // { configured, provider, from } | { configured:false, problem }
     note: "",
   };
 
@@ -37,7 +38,7 @@
 
   async function checkSession() {
     var r = await api("/api/admin/beta/session");
-    if (r.ok) { st.auth = "in"; st.who = r.data.admin; render(); loadList(); return; }
+    if (r.ok) { st.auth = "in"; st.who = r.data.admin; st.email = r.data.email || null; render(); loadList(); return; }
     st.auth = "out";
     if (r.status === 503) st.loginError = r.data.error;
     else if (sessionStorage.getItem(KEY_STORE)) { sessionStorage.removeItem(KEY_STORE); st.loginError = "That admin key wasn't accepted."; }
@@ -81,6 +82,19 @@
     return '<span class="ad-badge ' + s + '">' + esc(s === "expired" ? "Expired" : LABEL[s] || s) + "</span>";
   }
 
+  function mailOn() { return !!(st.email && st.email.configured); }
+
+  // One line saying what happened to this creator's invitation email.
+  function mailStatus(a) {
+    var s = a.invite_email_status;
+    var first = esc(a.full_name.split(" ")[0]);
+    if (s === "sent") return '<div class="ad-mail ok" role="status"><span class="dot"></span><span>Invitation emailed to ' + esc(a.email) + (a.invite_email_sent_at ? " · " + esc(B.fmtDateTime(a.invite_email_sent_at)) : "") + (a.invite_email_attempts > 1 ? " · " + esc(a.invite_email_attempts) + " sends" : "") + "</span></div>";
+    if (s === "sending") return '<div class="ad-mail" role="status"><span class="dot"></span><span>Sending the invitation email…</span></div>';
+    if (s === "failed") return '<div class="ad-mail err" role="alert"><span class="dot"></span><span><b>Email to ' + first + " didn't send.</b> " + esc(a.invite_email_error || "") + "</span></div>";
+    if (s === "not_configured") return '<div class="ad-mail off"><span class="dot"></span><span>Not emailed: automatic email is off. Share the code with ' + first + " yourself.</span></div>";
+    return '<div class="ad-mail off"><span class="dot"></span><span>Not emailed yet.</span></div>';
+  }
+
   function viewLogin() {
     return '<div class="bt-page"><div class="bt-shell" style="max-width:400px"><div class="bt-top"><a class="bt-brand" href="../"><img src="../logo-64.png" alt="">CreatorPulse</a></div>' +
       '<div class="bt-card"><h2>Beta admin</h2><p class="bt-sub">Enter the admin key, or sign in to CreatorPulse with an admin account and reload this page.</p>' +
@@ -101,7 +115,8 @@
     else if (st.loading && !st.list.length) rows = '<div class="ad-empty">Loading applications…</div>';
     else if (!st.list.length) rows = '<div class="ad-empty">' + (st.q || st.filter ? "No applications match." : "No applications yet. They'll appear here as creators apply.") + "</div>";
     else rows = st.list.map(function (a) {
-      return '<button class="ad-row" data-id="' + esc(a.id) + '" aria-current="' + (st.selected === a.id) + '"><span class="nm">' + esc(a.full_name) + "</span>" + badge(a) +
+      var mailTag = a.status === "approved" && a.invite_email_status === "failed" ? ' <span class="ad-tag err">Email failed</span>' : a.status === "approved" && a.invite_email_status === "sent" ? ' <span class="ad-tag">Emailed</span>' : "";
+      return '<button class="ad-row" data-id="' + esc(a.id) + '" aria-current="' + (st.selected === a.id) + '"><span class="nm">' + esc(a.full_name) + mailTag + "</span>" + badge(a) +
         '<span class="meta">@' + esc(a.tiktok_username) + " · " + esc(a.niche === "Other" && a.niche_other ? a.niche_other : a.niche) + " · " + esc(a.country) + " · applied " + esc(B.fmtDate(a.created_at)) + "</span></button>";
     }).join("");
     return '<div class="ad-tabs" role="tablist">' + tabHtml + "</div>" +
@@ -119,7 +134,7 @@
     var busy = !!st.busy;
     var actions = (a.allowedTransitions || []).map(function (s) {
       var cls = s === "approved" ? "bt-btn-accent" : s === "rejected" ? "bt-btn-danger" : "bt-btn-ghost";
-      return '<button class="bt-btn bt-btn-sm ' + cls + '" data-status="' + s + '"' + (busy ? " disabled" : "") + ">" + esc(ACTION[s]) + (s === "approved" ? " and create code" : "") + "</button>";
+      return '<button class="bt-btn bt-btn-sm ' + cls + '" data-status="' + s + '"' + (busy ? " disabled" : "") + ">" + esc(ACTION[s]) + (s === "approved" ? (mailOn() ? " and email invitation" : " and create code") : "") + "</button>";
     }).join("");
 
     var invite = "";
@@ -127,14 +142,22 @@
       var link = location.origin + "/beta/register.html?code=" + encodeURIComponent(st.issued.code);
       var mail = "mailto:" + encodeURIComponent(a.email) + "?subject=" + encodeURIComponent("Your CreatorPulse beta invitation") +
         "&body=" + encodeURIComponent("Hi " + a.full_name.split(" ")[0] + ",\n\nYou're in! Here is your invitation code for the CreatorPulse 30-Day Creator Beta:\n\n" + st.issued.code + "\n\nCreate your account here: " + link + "\n\nYour 30 days start when you activate your beta, not before. The code works for " + 14 + " days.\n\nThe CreatorPulse team");
-      invite = '<div class="ad-invite" role="status"><b>Invitation code</b> — copy it now; it won\'t be shown again.<span class="bt-code" id="issued-code">' + esc(st.issued.code) + "</span>" +
-        '<div class="ad-actions"><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy">Copy code</button><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy-link" data-link="' + esc(link) + '">Copy sign-up link</button><a class="bt-btn bt-btn-sm bt-btn-accent" href="' + esc(mail) + '">Email it to ' + esc(a.full_name.split(" ")[0]) + "</a></div></div>";
+      var emailed = a.invite_email_status === "sent";
+      invite = '<div class="ad-invite" role="status">' + mailStatus(a) +
+        (emailed ? "<b>Backup copy of the code</b> — only needed if " + esc(a.full_name.split(" ")[0]) + " can't find the email. It won't be shown again." : "<b>Invitation code</b> — copy it now; it won\'t be shown again.") +
+        '<span class="bt-code" id="issued-code">' + esc(st.issued.code) + "</span>" +
+        '<div class="ad-actions"><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy">Copy code</button><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy-link" data-link="' + esc(link) + '">Copy sign-up link</button>' +
+        (emailed ? "" : '<a class="bt-btn bt-btn-sm bt-btn-ghost" href="' + esc(mail) + '">Write the email myself</a>') +
+        (mailOn() && a.status === "approved" ? '<button class="bt-btn bt-btn-sm bt-btn-accent" data-act="resend"' + (busy ? " disabled" : "") + ">" + (emailed ? "Resend email" : "Try sending again") + "</button>" : "") +
+        "</div></div>";
     } else if (a.status === "approved") {
       var expired = a.invite_expires_at && new Date(a.invite_expires_at) < new Date();
-      invite = '<div class="ad-invite"><b>' + (a.invite_code_hint ? "Code ending …" + esc(a.invite_code_hint) : "No code issued") + "</b>" +
+      invite = '<div class="ad-invite">' + mailStatus(a) + "<b>" + (a.invite_code_hint ? "Code ending …" + esc(a.invite_code_hint) : "No code issued") + "</b>" +
         (a.invite_expires_at ? '<div style="font-size:12px;margin:4px 0 10px">' + (expired ? "Expired " : "Valid until ") + esc(B.fmtDate(a.invite_expires_at)) + "</div>" : "") +
-        '<button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="regen"' + (busy ? " disabled" : "") + ">Generate a new code</button>" +
-        '<div class="bt-hint">The old code stops working straight away.</div></div>';
+        '<div class="ad-actions">' +
+        (mailOn() ? '<button class="bt-btn bt-btn-sm bt-btn-accent" data-act="resend"' + (busy || a.invite_email_status === "sending" ? " disabled" : "") + ">" + (st.busy === "invite" ? "Sending…" : "Resend invitation email") + "</button>" : "") +
+        '<button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="regen"' + (busy ? " disabled" : "") + ">" + (mailOn() ? "New code without emailing" : "Generate a new code") + "</button></div>" +
+        '<div class="bt-hint">' + (mailOn() ? "Resending sends a fresh code. " : "") + "The old code stops working straight away.</div></div>";
     }
 
     var beta = a.beta || {};
@@ -181,6 +204,7 @@
     var keepNote = active && active.name === "note";
     root.innerHTML = '<div class="ad-page"><div class="ad-bar"><a class="bt-brand" href="../"><img src="../logo-64.png" alt="">CreatorPulse</a><b style="font-size:13px">Beta applications</b><span class="sp"></span>' +
       '<span class="ad-who">' + esc(st.who) + '</span><button class="bt-link" data-act="reload">Refresh</button><button class="bt-link" data-act="logout">Sign out</button></div>' +
+      (st.email && !st.email.configured ? '<div class="ad-banner" role="status"><b>Automatic invitation emails are off.</b> Approving still creates a code for you to share by hand. To turn emails on, add EMAIL_PROVIDER, EMAIL_API_KEY and EMAIL_FROM in your Render environment settings.' + (st.email.problem ? " (" + esc(st.email.problem) + ")" : "") + "</div>" : "") +
       '<div class="ad-wrap"><div>' + viewList() + "</div>" + viewDetail() + "</div></div>";
     if (keepSearch) { var q = root.querySelector('input[name="q"]'); if (q) { q.focus(); q.setSelectionRange(q.value.length, q.value.length); } }
     if (keepNote) { var n = root.querySelector('textarea[name="note"]'); if (n) { n.focus(); n.setSelectionRange(n.value.length, n.value.length); } }
@@ -210,12 +234,23 @@
       if (!d) return;
       replaceInList(d.application);
       st.issued = d.inviteCode ? { id: d.application.id, code: d.inviteCode } : null;
-      st.notice = next === "approved" ? "Approved. Send the invitation code below." : next === "rejected" ? "Application rejected." : "Moved back to pending.";
+      st.notice = next === "approved" ? approvedNotice(d) : next === "rejected" ? "Application rejected." : "Moved back to pending.";
+      if (next === "approved" && d.email && d.email.status === "failed") { st.error = "Approved, but the invitation email didn't send. Try again, or share the code below yourself."; st.notice = ""; }
       loadList(); return;
     }
+    if ((t = e.target.closest('[data-act="resend"]'))) {
+      if (!confirm("Email " + st.detail.full_name.split(" ")[0] + " a new invitation? It contains a fresh code, and the previous code stops working.")) return;
+      var rs = await act("/api/admin/beta/applications/" + st.detail.id + "/invite", { send: true }, "invite");
+      if (!rs) return;
+      replaceInList(rs.application);
+      st.issued = { id: rs.application.id, code: rs.inviteCode };
+      if (rs.email && rs.email.status === "sent") st.notice = "Invitation emailed again with a new code.";
+      else st.error = "The email didn't send. " + ((rs.email && rs.email.error) || "") + " The new code is below if you want to share it yourself.";
+      render(); return;
+    }
     if ((t = e.target.closest('[data-act="regen"]'))) {
-      if (!confirm("Generate a new code? The current one will stop working.")) return;
-      var r = await act("/api/admin/beta/applications/" + st.detail.id + "/invite", {}, "invite");
+      if (!confirm("Generate a new code without emailing it? The current one will stop working.")) return;
+      var r = await act("/api/admin/beta/applications/" + st.detail.id + "/invite", { send: false }, "invite");
       if (!r) return;
       replaceInList(r.application);
       st.issued = { id: r.application.id, code: r.inviteCode };
@@ -227,6 +262,13 @@
     if (e.target.closest('[data-act="reload"]')) { loadList(); return; }
     if (e.target.closest('[data-act="logout"]')) { sessionStorage.removeItem(KEY_STORE); st.auth = "out"; st.list = []; st.detail = null; st.selected = null; st.issued = null; render(); return; }
   });
+
+  function approvedNotice(d) {
+    var s = d.email && d.email.status;
+    if (s === "sent") return "Approved. The invitation email is on its way.";
+    if (s === "not_configured") return "Approved. Automatic email is off, so send the code below yourself.";
+    return "Approved. Send the invitation code below.";
+  }
 
   function copy(text, msg) {
     if (!text) return;

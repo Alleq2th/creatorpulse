@@ -59,6 +59,22 @@ create table if not exists public.beta_applications (
     check (status not in ('registered','active') or registered_at is not null)
 );
 
+-- Invitation email delivery (added with automatic invitation emails). Kept as
+-- ALTERs so running this file again upgrades a table created by the first
+-- version of this script.
+alter table public.beta_applications
+  add column if not exists invite_email_status          text,
+  add column if not exists invite_email_sent_at         timestamptz,
+  add column if not exists invite_email_last_attempt_at timestamptz,
+  add column if not exists invite_email_attempts        integer not null default 0,
+  add column if not exists invite_email_error           text,
+  add column if not exists invite_email_provider        text,
+  add column if not exists invite_email_message_id      text;
+
+alter table public.beta_applications drop constraint if exists beta_invite_email_status_check;
+alter table public.beta_applications add constraint beta_invite_email_status_check
+  check (invite_email_status is null or invite_email_status in ('sending','sent','failed','not_configured'));
+
 -- One open application per email. A rejected creator may apply again.
 create unique index if not exists beta_applications_open_email
   on public.beta_applications (lower(email))
