@@ -1,17 +1,21 @@
-// 30-Day Creator Beta Programme: applications, review, invitation codes,
-// registration and the 30-day access window.
+// 30-Day Creator Beta Programme: applications, review, joining and the
+// 30-day access window.
+//
+// There are no invitation codes. Once an application is approved, the
+// creator joins with the same email address they applied with: either on the
+// Join page (email + password) or simply by signing in to CreatorPulse with
+// that email. Joining starts their 30 days straight away. The programme is
+// always 30 days; admins can't change the length for everyone.
 //
 // Beta creators are ordinary Supabase Auth users. The only table here is
 // public.beta_applications (docs/sql/beta_programme.sql), which links to the
 // auth user once they register. Everything that touches the database goes
 // through createBetaService(), so routes/beta.js stays thin and the whole flow
 // can be tested with an in-memory stand-in for Supabase.
-const crypto = require("crypto");
-const { buildInviteEmail } = require("../lib/inviteMailer");
+const { buildApprovalEmail, buildReminderEmail } = require("../lib/inviteMailer");
 
 const TABLE = "beta_applications";
 const BETA_DAYS = 30;
-const INVITE_VALID_DAYS = 14;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 const NICHES = ["News", "Sports", "Finance", "Business", "Technology", "AI", "Education", "Health", "Entertainment", "Politics", "Science", "Gaming", "History", "Other"];
@@ -24,10 +28,18 @@ const PARTICIPANT_STATUSES = ["registered", "active", "completed", "expired", "r
 // kept, but beta-only features (tracking, new feedback, community) stop.
 const ENDED_STATUSES = ["completed", "expired", "revoked"];
 
-// Programme settings an admin can change (stored in beta_settings).
+// Programme settings (stored in beta_settings). The length is fixed at 30
+// days; only the completion rule (how many days count as "completed") can be
+// changed.
 const SETTINGS_TABLE = "beta_settings";
 const PROGRAMME_DEFAULTS = { programmeDays: BETA_DAYS, completionPercent: 50 };
-const PROGRAMME_LIMITS = { programmeDays: [7, 90], completionPercent: [10, 100] };
+const PROGRAMME_LIMITS = { completionPercent: [10, 100] };
+// Reminders: at most one per creator per day.
+const REMINDER_GAP_MS = 20 * 60 * 60 * 1000;
+// The short end-of-beta question shows from this many days before the end.
+const SURVEY_DAYS_BEFORE_END = 3;
+const SURVEY_PAY = ["yes", "maybe", "no"];
+const SURVEY_PRICES = ["Nothing, only if it's free", "Under $5 a month", "$5 to $10 a month", "$10 to $20 a month", "More than $20 a month"];
 const MAX_TOTAL_DAYS = 365; // matches the day_number check in the database
 const MAX_EXTEND_DAYS = 60;
 
@@ -44,8 +56,6 @@ const ADMIN_TRANSITIONS = {
   revoked: [],
 };
 
-// Columns an admin screen may see. invite_code_hash is never sent anywhere.
-const ADMIN_COLUMNS = "id,created_at,updated_at,full_name,email,country,tiktok_username,other_social,niche,niche_other,content_type,posting_frequency,motivation,status,reviewed_at,reviewed_by,notes,invite_code_hint,invite_created_at,invite_expires_at,invite_email_status,invite_email_sent_at,invite_email_last_attempt_at,invite_email_attempts,invite_email_error,invite_email_provider,user_id,registered_at,activated_at,expires_at,programme_days,extended_days,completed_at,revoked_at,revoked_by,revoke_reason";
 
 // Invitation email delivery states (invite_email_status).
 const EMAIL_STATUSES = ["sending", "sent", "failed", "not_configured"];
@@ -107,28 +117,6 @@ function validateApplication(body) {
   return Object.keys(errors).length ? { errors } : { value };
 }
 
-// ── Invitation codes ────────────────────────────────────────────────────────
-// 12 characters from a 31-symbol alphabet with no look-alikes (0/O, 1/I/L):
-// about 59 bits, shown as CPB-XXXX-XXXX-XXXX.
-const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-function generateInviteCode() {
-  const bytes = crypto.randomBytes(12);
-  let s = "";
-  for (let i = 0; i < 12; i++) s += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
-  return `CPB-${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8)}`;
-}
-// Accepts the code however it was typed: any case, spaces, missing dashes.
-function normalizeInviteCode(input) {
-  const raw = String(input || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-  const body = raw.startsWith("CPB") ? raw.slice(3) : raw;
-  if (body.length !== 12) return null;
-  for (const ch of body) if (!CODE_ALPHABET.includes(ch)) return null;
-  return `CPB-${body.slice(0, 4)}-${body.slice(4, 8)}-${body.slice(8)}`;
-}
-function hashInviteCode(code) {
-  return crypto.createHash("sha256").update(`creatorpulse-beta:${code}`).digest("hex");
-}
-
 // ── Beta window ─────────────────────────────────────────────────────────────
 // How many days this creator's programme lasts, extensions included. Taken
 // from the window itself once it has started, so an extension simply moves
@@ -164,10 +152,18 @@ function betaSummary(row, nowMs) {
   } else if (ENDED_STATUSES.includes(row.status)) {
     remainingDays = 0;
   }
+  const survey = {
+    answeredAt: row.survey_answered_at || null,
+    // Shown near the end of the programme and after it, until answered.
+    due: !row.survey_answered_at && (
+      (betaStatus === "active" && remainingDays != null && remainingDays <= SURVEY_DAYS_BEFORE_END) ||
+      betaStatus === "completed" || betaStatus === "expired"),
+  };
   return {
     applicationId: row.id,
     status: row.status,
     betaStatus,
+    survey,
     activatedAt: row.activated_at || null,
     expiresAt: row.expires_at || null,
     completedAt: row.completed_at || null,
@@ -187,9 +183,8 @@ async function readProgrammeSettings(db) {
   const out = { ...PROGRAMME_DEFAULTS };
   if (!db) return out;
   try {
-    const { data } = await db.from(SETTINGS_TABLE).select("key,value").in("key", ["programme_days", "completion_percent"]);
+    const { data } = await db.from(SETTINGS_TABLE).select("key,value").in("key", ["completion_percent"]);
     for (const r of data || []) {
-      if (r.key === "programme_days") { const n = clampInt(Number(r.value), PROGRAMME_LIMITS.programmeDays); if (n) out.programmeDays = n; }
       if (r.key === "completion_percent") { const n = clampInt(Number(r.value), PROGRAMME_LIMITS.completionPercent); if (n) out.completionPercent = n; }
     }
   } catch (_) { /* defaults */ }
@@ -235,7 +230,7 @@ async function sweepEnded(db, nowMs) {
 function adminView(row, nowMs) {
   if (!row) return null;
   const { invite_code_hash, ...rest } = row;
-  return { ...rest, notes: Array.isArray(row.notes) ? row.notes : [], beta: betaSummary(row, nowMs), allowedTransitions: ADMIN_TRANSITIONS[row.status] || [], canExtend: !!row.activated_at && row.status !== "registered", canRevoke: ["registered", "active", "completed", "expired"].includes(row.status), canRestore: row.status === "revoked" };
+  return { ...rest, notes: Array.isArray(row.notes) ? row.notes : [], beta: betaSummary(row, nowMs), allowedTransitions: ADMIN_TRANSITIONS[row.status] || [], canExtend: !!row.activated_at && row.status !== "registered", canRevoke: ["registered", "active", "completed", "expired"].includes(row.status), canRestore: row.status === "revoked", canRemind: isLive(row, nowMs) };
 }
 
 function isDuplicateError(error) {
@@ -270,13 +265,6 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     if (error) throw new BetaError(500, "Couldn't load the application.", "DB_ERROR");
     return data || null;
   }
-  async function getByInvite(code) {
-    const norm = normalizeInviteCode(code);
-    if (!norm) return null;
-    const { data, error } = await db.from(TABLE).select("*").eq("invite_code_hash", hashInviteCode(norm)).maybeSingle();
-    if (error) throw new BetaError(500, "Couldn't check the code.", "DB_ERROR");
-    return data || null;
-  }
   async function getByUser(userId) {
     const { data, error } = await db.from(TABLE).select("*").eq("user_id", userId).maybeSingle();
     if (error) throw new BetaError(500, "Couldn't load your beta status.", "DB_ERROR");
@@ -295,37 +283,24 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     return (data && data[0]) || null;
   }
 
-  function invitePatch() {
-    const code = generateInviteCode();
-    const t = now();
-    return {
-      code,
-      patch: {
-        invite_code_hash: hashInviteCode(code),
-        invite_code_hint: code.slice(-4),
-        invite_created_at: iso(t),
-        invite_expires_at: iso(t + INVITE_VALID_DAYS * DAY_MS),
-      },
-    };
-  }
-
-  function signupLink(code) {
+  function link(path) {
     const base = String(appUrl || "").trim().replace(/\/+$/, "");
     if (!/^https?:\/\//i.test(base)) return null;
-    return `${base}/beta/register?code=${encodeURIComponent(code)}`;
+    return base + path;
+  }
+  function mailStatus() {
+    return mailer ? mailer.status() : { configured: false, problem: "Automatic email is not set up." };
   }
 
-  // Email the code that was just issued. Never throws: the approval has
-  // already been saved, so a provider problem is recorded on the application
-  // (and shown to the admin, who still has the code to share by hand).
-  // Every write is tied to this code's hash, so a slow send for an old code
-  // can never overwrite the status of a newer one.
-  async function deliverInvite(row, code) {
-    const hash = hashInviteCode(code);
+  // Email "you're approved, join with this email". Never throws: the approval
+  // is already saved, so a provider problem is recorded on the application
+  // and shown to the admin. Writes only apply while the application is still
+  // approved and not yet joined.
+  async function deliverApproval(row) {
     const t = now();
-    const tied = (patch) => db.from(TABLE).update(patch).eq("id", row.id).eq("invite_code_hash", hash).select("*")
+    const tied = (patch) => db.from(TABLE).update(patch).eq("id", row.id).eq("status", "approved").select("*")
       .then(({ data }) => (data && data[0]) || null, () => null);
-    const st = mailer ? mailer.status() : { configured: false, problem: "Automatic email is not set up." };
+    const st = mailStatus();
     if (!st.configured) {
       const saved = await tied({ invite_email_status: "not_configured", invite_email_error: `Automatic email is not set up. ${st.problem || ""}`.trim(), invite_email_last_attempt_at: iso(t) });
       return saved || row;
@@ -334,7 +309,7 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     await tied({ invite_email_status: "sending", invite_email_error: null, invite_email_last_attempt_at: iso(t), invite_email_attempts: attempts, invite_email_provider: st.provider });
     let patch;
     try {
-      const email = buildInviteEmail({ fullName: row.full_name, code, link: signupLink(code), expiresAt: row.invite_expires_at, betaDays: BETA_DAYS });
+      const email = buildApprovalEmail({ fullName: row.full_name, email: row.email, link: link("/beta/register.html?email=" + encodeURIComponent(row.email)), betaDays: BETA_DAYS });
       const sent = await mailer.send({ to: row.email, ...email });
       patch = { invite_email_status: "sent", invite_email_sent_at: iso(now()), invite_email_error: null, invite_email_message_id: sent.messageId ? String(sent.messageId).slice(0, 200) : null };
     } catch (e) {
@@ -388,50 +363,33 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     return adminView(row, now());
   }
 
-  // Admin: approve / reject / back to pending. Approving issues a code, which
-  // is returned once here and never stored in readable form.
+  // Admin: approve / reject / back to pending. Approving emails the creator
+  // (when email is set up) to say they can join with their email.
   async function setStatus(id, nextStatus, adminLabel) {
     const row = await getById(id);
     if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
     const allowed = ADMIN_TRANSITIONS[row.status] || [];
     if (!allowed.includes(nextStatus)) throw new BetaError(409, `An application that is ${row.status} can't be moved to ${nextStatus}.`, "BAD_TRANSITION");
-    const patch = { status: nextStatus, reviewed_at: iso(now()), reviewed_by: adminLabel || "admin" };
-    let code = null;
-    if (nextStatus === "approved") {
-      const inv = invitePatch();
-      code = inv.code;
-      Object.assign(patch, inv.patch);
-    } else {
-      // Rejecting or reopening withdraws any outstanding code.
-      Object.assign(patch, { invite_code_hash: null, invite_code_hint: null, invite_created_at: null, invite_expires_at: null }, EMAIL_RESET);
-    }
-    if (nextStatus === "approved") Object.assign(patch, EMAIL_RESET);
+    const patch = { status: nextStatus, reviewed_at: iso(now()), reviewed_by: adminLabel || "admin", ...EMAIL_RESET };
     let updated = await updateIf(id, row.status, patch);
     if (!updated) throw new BetaError(409, "Someone else changed this application. Refresh and try again.", "STALE");
-    if (code) updated = await deliverInvite(updated, code);
-    return { application: adminView(updated, now()), inviteCode: code, email: emailSummary(updated) };
+    if (nextStatus === "approved") updated = await deliverApproval(updated);
+    return { application: adminView(updated, now()), email: emailSummary(updated) };
   }
 
-  // Admin: a fresh code for an approved creator (lost or failed email,
-  // expired code), emailed to them unless send is false. Codes are stored
-  // only as a hash, so "resend" always means a new code; the previous one
-  // stops working immediately.
-  async function regenerateInvite(id, { send = true } = {}) {
+  // Admin: send the "you're approved" email again.
+  async function resendApproval(id) {
     const row = await getById(id);
     if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
-    if (row.status !== "approved") throw new BetaError(409, "Invitations can only be sent to approved applications.", "BAD_STATUS");
-    if (send && row.invite_email_status === "sending" && row.invite_email_last_attempt_at && now() - new Date(row.invite_email_last_attempt_at).getTime() < 60 * 1000) {
-      throw new BetaError(409, "An invitation email is already being sent. Wait a moment, then refresh.", "SENDING");
+    if (row.status !== "approved") throw new BetaError(409, "Only approved creators who haven't joined yet can be emailed again.", "BAD_STATUS");
+    if (!mailStatus().configured) throw new BetaError(409, "Automatic email isn't set up yet, so nothing can be sent. Tell the creator yourself that they can join with their email.", "EMAIL_OFF");
+    if (row.invite_email_status === "sending" && row.invite_email_last_attempt_at && now() - new Date(row.invite_email_last_attempt_at).getTime() < 60 * 1000) {
+      throw new BetaError(409, "The email is already being sent. Wait a moment, then refresh.", "SENDING");
     }
-    const inv = invitePatch();
-    let updated = await updateIf(id, "approved", { ...inv.patch, ...(send ? {} : { invite_email_status: null, invite_email_error: null }) });
-    if (!updated) throw new BetaError(409, "Someone else changed this application. Refresh and try again.", "STALE");
-    if (send) updated = await deliverInvite(updated, inv.code);
-    return { application: adminView(updated, now()), inviteCode: inv.code, email: emailSummary(updated) };
+    const updated = await deliverApproval(row);
+    return { application: adminView(updated, now()), email: emailSummary(updated) };
   }
-  function emailStatus() {
-    return mailer ? mailer.status() : { configured: false, problem: "Automatic email is not set up." };
-  }
+  function emailStatus() { return mailStatus(); }
 
   async function addNote(id, text, adminLabel) {
     const note = cleanMultiline(text, 2000);
@@ -444,55 +402,92 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     return adminView(updated, now());
   }
 
-  // Public: is this code usable? Returns who it's for, so the creator can
-  // confirm it's theirs before setting a password.
-  async function checkInvite(code) {
-    if (!normalizeInviteCode(code)) throw new BetaError(400, "That doesn't look like a CreatorPulse invitation code. It should look like CPB-XXXX-XXXX-XXXX.", "BAD_CODE");
-    const row = await getByInvite(code);
-    if (!row || row.status !== "approved" || row.user_id) throw new BetaError(404, "This invitation code isn't valid. It may have been used or replaced. Contact the CreatorPulse team for a new one.", "INVALID_CODE");
-    if (row.invite_expires_at && new Date(row.invite_expires_at).getTime() <= now()) throw new BetaError(410, "This invitation code has expired. Ask the CreatorPulse team for a new one.", "EXPIRED_CODE");
-    return row;
-  }
-  async function validateInvite(code) {
-    const row = await checkInvite(code);
-    return { valid: true, email: row.email, fullName: row.full_name, inviteExpiresAt: row.invite_expires_at };
-  }
-
   async function signIn(email, password) {
     const { data, error } = await signer.auth.signInWithPassword({ email, password });
     if (error || !data || !data.session) return null;
     return data;
   }
 
-  // Public: create the account for an approved application and link it.
-  // The email always comes from the application, never from the request.
-  async function register({ code, password, name }) {
-    const row = await checkInvite(code);
+  // The approved, not-yet-joined application for this email, if any.
+  async function approvedFor(email) {
+    const em = normEmail(email);
+    if (!em) return null;
+    const { data, error } = await db.from(TABLE).select("*").eq("email", em).eq("status", "approved").is("user_id", null).limit(1);
+    if (error) throw new BetaError(500, "Couldn't check your application.", "DB_ERROR");
+    return (data && data[0]) || null;
+  }
+
+  // Link an account to its approved application and start the 30 days now.
+  // Conditional on the application still being approved and unlinked, so a
+  // double tap or two devices can't both win. Returns the row, or null.
+  async function linkAndStart(row, userId) {
+    const t = now();
+    const patch = { status: "active", user_id: userId, registered_at: iso(t), activated_at: iso(t), expires_at: iso(t + BETA_DAYS * DAY_MS), programme_days: BETA_DAYS, invite_code_hash: null };
+    try { return await updateIf(row.id, "approved", patch, "user_id"); }
+    catch (e) {
+      if (e && e.code === "CONFLICT") throw e;
+      // Before the admin-workspace database update there is no programme_days
+      // column; the window itself still records the length.
+      const { programme_days, ...rest } = patch;
+      return updateIf(row.id, "approved", rest, "user_id");
+    }
+  }
+
+  // Public: join the beta with the email you applied with and a password.
+  // Creates the CreatorPulse account (or uses the existing one, if the
+  // password matches) and starts the 30 days.
+  async function join({ email, password, name }) {
+    const em = normEmail(email);
+    if (!isEmail(em)) { const e = new BetaError(400, "Enter the email address you applied with.", "VALIDATION"); e.fields = { email: "Enter a valid email address." }; throw e; }
     const pw = typeof password === "string" ? password : "";
     if (pw.length < 8) throw new BetaError(400, "Choose a password of at least 8 characters.", "WEAK_PASSWORD");
     if (pw.length > 72) throw new BetaError(400, "Passwords can be at most 72 characters.", "WEAK_PASSWORD");
+
+    const row = await approvedFor(em);
+    if (!row) {
+      const { data: rows } = await db.from(TABLE).select("status").eq("email", em).order("created_at", { ascending: false }).limit(1);
+      const last = rows && rows[0];
+      if (!last) throw new BetaError(404, "We don't have a beta application for this email. Check the spelling, or apply first.", "NO_APPLICATION");
+      if (last.status === "pending") throw new BetaError(409, "Your application is still being reviewed. We'll let you know as soon as it's approved.", "PENDING");
+      if (last.status === "rejected") throw new BetaError(403, "This application wasn't approved for the beta. You can still create a regular CreatorPulse account.", "REJECTED");
+      throw new BetaError(409, "You've already joined the beta with this email. Sign in to CreatorPulse to continue.", "ALREADY_JOINED");
+    }
     const displayName = clean(name, 120) || row.full_name;
 
+    // Create the account exactly like the regular sign-up does (Supabase
+    // signUp), so the same email-confirmation rules apply. The beta never
+    // marks an email as confirmed on its own: knowing someone's email is not
+    // enough to take their place.
     let userId = null;
     let createdNow = false;
-    const { data: created, error: createErr } = await db.auth.admin.createUser({
+    let session = null;
+    const { data: up, error: upErr } = await signer.auth.signUp({
       email: row.email,
       password: pw,
-      // The code was sent to this address by the team, which is what proves
-      // the creator owns it, so no second confirmation email is needed.
-      email_confirm: true,
-      user_metadata: { name: displayName, niches: [], platforms: [], primaryPlatform: "", postsPerDay: 3, betaApplicationId: row.id },
+      options: { data: { name: displayName, niches: [], platforms: [], primaryPlatform: "", postsPerDay: 3 } },
     });
-    if (createErr) {
-      if (!isEmailTaken(createErr)) throw new BetaError(502, "Couldn't create your account. Please try again.", "AUTH_ERROR");
-      // They already have a regular CreatorPulse account: link that one,
-      // provided they prove it's theirs with its password.
+    // Supabase hides whether an email is taken when confirmation is on: it
+    // returns a user with no identities instead of an error.
+    const taken = (upErr && isEmailTaken(upErr)) || (!upErr && up && up.user && Array.isArray(up.user.identities) && up.user.identities.length === 0);
+    if (upErr && !taken) {
+      if (/password/i.test(String(upErr.message || ""))) throw new BetaError(400, String(upErr.message).slice(0, 200), "WEAK_PASSWORD");
+      throw new BetaError(502, "Couldn't create your account. Please try again.", "AUTH_ERROR");
+    }
+    if (taken) {
+      // They already have a regular CreatorPulse account: use that one,
+      // provided the password is right.
       const existing = await signIn(row.email, pw);
-      if (!existing) throw new BetaError(409, `${row.email} already has a CreatorPulse account. Enter that account's password to add the beta to it.`, "ACCOUNT_EXISTS");
+      if (!existing) throw new BetaError(409, `${row.email} already has a CreatorPulse account. Enter that account's password (or use "Forgot password" in the app).`, "ACCOUNT_EXISTS");
       userId = existing.user.id;
-    } else {
-      userId = created.user.id;
+      session = existing;
+    } else if (up && up.session && up.user) {
+      userId = up.user.id;
       createdNow = true;
+      session = { user: up.user, session: up.session };
+    } else {
+      // Email confirmation is switched on: nothing is linked until they
+      // confirm and sign in, which joins them automatically (autoJoin).
+      return { application: null, session: null, needsConfirmation: true, email: row.email, name: displayName };
     }
 
     const already = await getByUser(userId);
@@ -500,21 +495,30 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
       if (createdNow) await db.auth.admin.deleteUser(userId).catch(() => {});
       throw new BetaError(409, "This account is already part of the beta.", "ALREADY_LINKED");
     }
-
-    const t = now();
-    const linked = await updateIf(row.id, "approved", {
-      status: "registered",
-      user_id: userId,
-      registered_at: iso(t),
-      invite_code_hash: null, // single use
-    }, "user_id");
+    const linked = await linkAndStart(row, userId);
     if (!linked) {
       if (createdNow) await db.auth.admin.deleteUser(userId).catch(() => {});
-      throw new BetaError(409, "This invitation code was just used. If that wasn't you, contact the CreatorPulse team.", "CODE_USED");
+      throw new BetaError(409, "You've already joined the beta with this email. Sign in to CreatorPulse to continue.", "ALREADY_JOINED");
     }
+    return { application: betaSummary(linked, now()), session, needsConfirmation: false, email: row.email, name: displayName };
+  }
 
-    const session = await signIn(row.email, pw);
-    return { application: betaSummary(linked, t), session, email: row.email, name: displayName };
+  // Signed-in user: if their email has an approved application, join them
+  // automatically (and start a place that was set up but never started).
+  // Called when someone signs in and whenever the app checks beta status.
+  // Never throws.
+  async function autoJoin(user) {
+    try {
+      if (!user || !user.id) return null;
+      const mine = await getByUser(user.id);
+      if (mine) {
+        if (mine.status === "registered") { await activate(user.id); return getByUser(user.id); }
+        return mine;
+      }
+      const row = await approvedFor(user.email);
+      if (!row) return null;
+      return await linkAndStart(row, user.id);
+    } catch (_) { return null; }
   }
 
   // Signed-in creator starts their 30 days. Pressing it twice is harmless.
@@ -524,7 +528,7 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     if (row.status === "active") return betaSummary(row, now());
     if (row.status !== "registered") throw new BetaError(409, "This beta place can't be activated.", "BAD_STATUS");
     const t = now();
-    const days = (await readProgrammeSettings(db)).programmeDays;
+    const days = BETA_DAYS;
     const patch = { status: "active", programme_days: days, activated_at: iso(t), expires_at: iso(t + days * DAY_MS) };
     let updated;
     try { updated = await updateIf(row.id, "registered", patch); }
@@ -542,7 +546,8 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     return betaSummary(updated, t);
   }
 
-  async function statusForUser(userId) {
+  async function statusForUser(userId, user) {
+    if (user) await autoJoin(user);
     const row = await getByUser(userId);
     return betaSummary(await finalizeIfEnded(db, row, now()), now());
   }
@@ -609,33 +614,56 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     return adminView(updated, now());
   }
 
-  // Admin: every invitation code, outstanding and used. Codes themselves are
-  // never stored, so this shows the last four characters only.
-  async function listInviteCodes() {
-    const { data, error } = await db.from(TABLE).select("id,full_name,email,status,invite_code_hint,invite_created_at,invite_expires_at,invite_email_status,invite_email_sent_at,registered_at,reviewed_at").in("status", ["approved", "registered", "active", "completed", "expired", "revoked"]).order("reviewed_at", { ascending: false }).limit(2000);
-    if (error) throw new BetaError(500, "Couldn't load invitation codes.", "DB_ERROR");
-    const t = now();
-    return (data || []).map((r) => {
-      let state;
-      if (r.status !== "approved") state = "used";
-      else if (!r.invite_code_hint) state = "none";
-      else if (r.invite_expires_at && Date.parse(r.invite_expires_at) <= t) state = "expired";
-      else state = "valid";
-      return { applicationId: r.id, name: r.full_name, email: r.email, status: r.status, state, hint: r.invite_code_hint || null, createdAt: r.invite_created_at || null, expiresAt: r.invite_expires_at || null, emailStatus: r.invite_email_status || null, usedAt: r.registered_at || null };
-    });
-  }
-
-  // Admin: cancel an outstanding code without issuing a new one.
-  async function revokeInvite(id, adminLabel) {
+  // Admin: nudge a creator who hasn't been using the app. Emails them when
+  // email is set up; otherwise returns a ready-made message the admin can
+  // send from their own email app. At most one email per creator per day.
+  async function sendReminder(id, adminLabel) {
     const row = await getById(id);
     if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
-    if (row.status !== "approved" || !row.invite_code_hint) throw new BetaError(409, "There's no outstanding code to cancel.", "BAD_STATUS");
-    const updated = await updateIf(id, "approved", {
-      invite_code_hash: null, invite_code_hint: null, invite_created_at: null, invite_expires_at: null, ...EMAIL_RESET,
-      notes: withNote(row, `Cancelled invitation code ending ${row.invite_code_hint}.`, adminLabel),
-    });
-    if (!updated) throw new BetaError(409, "Someone else changed this application. Refresh and try again.", "STALE");
-    return adminView(updated, now());
+    if (!isLive(row, now())) throw new BetaError(409, "Only creators in an active programme can be reminded.", "BAD_STATUS");
+    const last = row.last_reminder_at ? Date.parse(row.last_reminder_at) : 0;
+    const daysLeft = betaSummary(row, now()).remainingDays;
+    const message = buildReminderEmail({ fullName: row.full_name, link: link("/"), daysLeft, betaDays: BETA_DAYS });
+    const st = mailStatus();
+    if (!st.configured) {
+      return { sent: false, emailOff: true, draft: { to: row.email, subject: message.subject, body: message.text }, application: adminView(row, now()) };
+    }
+    if (last && now() - last < REMINDER_GAP_MS) {
+      throw new BetaError(409, `${row.full_name.split(" ")[0]} was already reminded today. Try again tomorrow.`, "TOO_SOON");
+    }
+    try {
+      await mailer.send({ to: row.email, ...message });
+    } catch (e) {
+      throw new BetaError(502, `The reminder didn't send. ${String((e && e.message) || "").slice(0, 200)}`.trim(), "EMAIL_FAILED");
+    }
+    const notes = withNote(row, "Sent a reminder email.", adminLabel);
+    let updated = null;
+    try { updated = await updateIf(id, row.status, { last_reminder_at: iso(now()), reminder_count: (Number(row.reminder_count) || 0) + 1, notes }); }
+    catch (_) { /* reminder columns not added yet: keep the note at least */ }
+    if (!updated) updated = await updateIf(id, row.status, { notes }).catch(() => null);
+    return { sent: true, application: adminView(updated || row, now()) };
+  }
+
+  // Signed-in creator answers the short end-of-beta question.
+  async function submitSurvey(userId, body) {
+    const row = await getByUser(userId);
+    if (!row) throw new BetaError(404, "This account isn't part of the beta.", "NOT_BETA");
+    if (!betaSummary(row, now()).survey.due && !row.survey_answered_at) throw new BetaError(409, "This question opens near the end of your beta.", "NOT_YET");
+    const b = body || {};
+    const errors = {};
+    const wouldPay = clean(b.wouldPay, 10).toLowerCase();
+    if (!SURVEY_PAY.includes(wouldPay)) errors.wouldPay = "Choose an answer.";
+    const price = clean(b.price, 60);
+    if (price && !SURVEY_PRICES.includes(price)) errors.price = "Choose one of the options.";
+    const testimonial = cleanMultiline(b.testimonial, 600) || null;
+    if (Object.keys(errors).length) { const e = new BetaError(400, "Please answer the question.", "VALIDATION"); e.fields = errors; throw e; }
+    const patch = {
+      survey_answered_at: iso(now()), survey_would_pay: wouldPay, survey_price: price || null,
+      survey_testimonial: testimonial, survey_testimonial_ok: !!(testimonial && b.testimonialOk === true),
+    };
+    const { data, error } = await db.from(TABLE).update(patch).eq("id", row.id).select("*");
+    if (error) throw new BetaError(500, "Couldn't save your answer. Please try again.", "DB_ERROR");
+    return betaSummary((data && data[0]) || { ...row, ...patch }, now());
   }
 
   async function programmeSettings() {
@@ -646,10 +674,8 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     const errors = {};
     const rows = [];
     const t = iso(now());
-    if (b.programmeDays !== undefined) {
-      const n = clampInt(Number(b.programmeDays), PROGRAMME_LIMITS.programmeDays);
-      if (!n) errors.programmeDays = `Choose between ${PROGRAMME_LIMITS.programmeDays[0]} and ${PROGRAMME_LIMITS.programmeDays[1]} days.`;
-      else rows.push({ key: "programme_days", value: String(n), updated_at: t, updated_by: adminLabel || "admin" });
+    if (b.programmeDays !== undefined && Number(b.programmeDays) !== BETA_DAYS) {
+      errors.programmeDays = `The programme is always ${BETA_DAYS} days.`;
     }
     if (b.completionPercent !== undefined) {
       const n = clampInt(Number(b.completionPercent), PROGRAMME_LIMITS.completionPercent);
@@ -664,7 +690,7 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     return programmeSettings();
   }
 
-  return { submitApplication, listApplications, getApplication, setStatus, regenerateInvite, emailStatus, addNote, validateInvite, register, activate, statusForUser, extendAccess, revokeAccess, restoreAccess, listInviteCodes, revokeInvite, programmeSettings, saveProgrammeSettings, sweep: () => sweepEnded(db, now()) };
+  return { submitApplication, listApplications, getApplication, setStatus, resendApproval, emailStatus, addNote, join, autoJoin, activate, statusForUser, extendAccess, revokeAccess, restoreAccess, sendReminder, submitSurvey, programmeSettings, saveProgrammeSettings, sweep: () => sweepEnded(db, now()) };
 }
 
 module.exports = {
@@ -672,9 +698,6 @@ module.exports = {
   emailSummary,
   EMAIL_STATUSES,
   validateApplication,
-  generateInviteCode,
-  normalizeInviteCode,
-  hashInviteCode,
   betaSummary,
   totalDays,
   isLive,
@@ -694,5 +717,6 @@ module.exports = {
   STATUSES,
   ADMIN_TRANSITIONS,
   BETA_DAYS,
-  INVITE_VALID_DAYS,
+  SURVEY_PAY,
+  SURVEY_PRICES,
 };

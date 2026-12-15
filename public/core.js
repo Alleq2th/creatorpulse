@@ -4848,9 +4848,9 @@ function renderAuth(){
     <div class="auth-beta">
       <div class="auth-beta-kicker">30-Day Creator Beta</div>
       <div class="auth-beta-title">Apply for Creator Demo Access</div>
-      <div class="auth-beta-sub">Get 30 days of full access. Your days start when you activate, not when you apply.</div>
+      <div class="auth-beta-sub">Get 30 days of full access. Your days start when you join, not when you apply.</div>
       <a class="btn auth-beta-cta" href="beta/apply.html">Apply for Demo Access</a>
-      <a class="auth-beta-code" href="beta/register.html">Have an invitation code? Join the beta</a>
+      <a class="auth-beta-code" href="beta/register.html">Approved? Join the beta with your email</a>
     </div>` : "";
 
   document.getElementById("root").innerHTML = `<div class="auth-wrap"><div class="auth-inner">${head}${body}</div>${beta ? `<div class="auth-inner auth-inner-beta">${beta}</div>` : ""}</div>`;

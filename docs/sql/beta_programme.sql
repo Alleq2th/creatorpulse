@@ -5,12 +5,14 @@
 -- table only records their application and links to that user once they
 -- register, so there is no second user table and no second login system.
 --
--- Status flow:
---   pending -> approved (invite code issued) -> registered (account created
---   with the code) -> active (creator pressed Activate; the 30 days start).
+-- Status flow (current):
+--   pending -> approved -> active (the creator joins with the email they
+--   applied with; the 30 days start that moment) -> completed / expired.
 --   pending/approved -> rejected, and rejected -> pending/approved.
--- "Expired" is not stored: an active row whose expires_at has passed is
--- reported as expired by the server.
+--   "registered" is only kept for creators who signed up under the old
+--   invitation-code flow and never pressed Activate; they start automatically
+--   next time they sign in. There are no invitation codes any more: the
+--   invite_code_* columns are left in place (unused) so no data is lost.
 
 create extension if not exists pgcrypto;
 
@@ -243,3 +245,28 @@ revoke all on public.beta_daily_progress  from anon, authenticated;
 revoke all on public.beta_feedback        from anon, authenticated;
 revoke all on public.beta_settings        from anon, authenticated;
 update storage.buckets set public = false where id = 'beta-feedback';
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Simpler joining, reminders and the end-of-beta question. Added with the
+-- "no invitation codes, 30 days fixed" update. Safe to run again.
+-- ═══════════════════════════════════════════════════════════════════════════
+
+-- Reminder emails an admin sends to quiet creators.
+alter table public.beta_applications
+  add column if not exists last_reminder_at timestamptz,
+  add column if not exists reminder_count   integer not null default 0;
+
+-- The short question creators answer near the end of their 30 days.
+alter table public.beta_applications
+  add column if not exists survey_answered_at    timestamptz,
+  add column if not exists survey_would_pay      text,
+  add column if not exists survey_price          text,
+  add column if not exists survey_testimonial    text,
+  add column if not exists survey_testimonial_ok boolean not null default false;
+
+alter table public.beta_applications drop constraint if exists beta_survey_would_pay_check;
+alter table public.beta_applications add constraint beta_survey_would_pay_check
+  check (survey_would_pay is null or survey_would_pay in ('yes', 'maybe', 'no'));
+
+-- The programme length is fixed at 30 days now. An old 'programme_days'
+-- setting, if one was saved, is simply ignored by the server.

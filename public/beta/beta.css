@@ -232,3 +232,10 @@ button.ws-stat:hover{border-color:var(--br2);background:var(--sf2)}
 .ws-table td{white-space:nowrap}
 .ws-table td:first-child{white-space:normal;min-width:110px}
 .ws-table .bt-link{text-align:left}
+/* Needs-attention row: creator + reminder button side by side */
+.ws-attn{display:flex;gap:8px;align-items:stretch;margin-bottom:6px}
+.ws-attn .ws-mini{margin-bottom:0;flex:1;min-width:0}
+.ws-attn>.bt-btn{flex:none;align-self:center;white-space:nowrap}
+/* Phone: keep the admin bar on one line (brand, Refresh, Sign out) */
+.ad-bar>b{white-space:nowrap}
+@media (max-width:600px){.ad-bar{gap:10px;padding:10px 14px}.ad-bar .ad-who,.ad-bar>b{display:none}.ad-bar .bt-link{white-space:nowrap}}

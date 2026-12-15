@@ -56,10 +56,18 @@ async function start() {
     assert.equal(ap.status, 201);
     const id = db._tables.beta_applications[0].id;
     const ok = await call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, admin);
-    const reg = await call("POST", "/api/beta/register", { code: ok.data.inviteCode, password: "goodpassword" });
+    assert.equal(ok.status, 200, JSON.stringify(ok.data));
+    const row = db._tables.beta_applications.find((a) => a.id === id);
+    const reg = await call("POST", "/api/beta/join", { email: row.email, password: "goodpassword" });
     assert.equal(reg.status, 201, JSON.stringify(reg.data));
     const auth = { Authorization: `Bearer ${reg.data.token}` };
-    if (activate) assert.equal((await call("POST", "/api/beta/activate", null, auth)).status, 200);
+    // Joining starts the 30 days at once. A creator who signed up under the
+    // old invitation-code flow but never started is "registered": recreate
+    // that state when a test needs it.
+    if (!(activate)) {
+      Object.assign(row, { status: "registered", activated_at: null, expires_at: null, programme_days: null });
+      db._tables.beta_activity_events = (db._tables.beta_activity_events || []).filter((e) => e.application_id !== id);
+    }
     await settle();
     return { id, auth, token: reg.data.token };
   }
@@ -83,7 +91,7 @@ test("dashboard shows the creator, niche, dates, current day and real counts", a
     assert.equal(Date.parse(d.programme.endDate) - Date.parse(d.programme.startDate), 30 * DAY);
     assert.equal(d.calendar.length, 30);
     assert.equal(d.calendar[0].state, "today");
-    assert.equal(d.activity.logins, 0, "the sign-in at registration happens before day 1, so it is not counted");
+    assert.equal(d.activity.logins, 1, "joining signs them in on day 1, so that sign-in counts");
     assert.equal(d.activity.generations, 0);
     assert.equal(d.activity.sessions, 0);
     assert.ok(r.data.options.categories.length === 7);
@@ -98,7 +106,7 @@ test("logging in does not complete a day; a successful generation does, once", a
     await h.call("POST", "/api/beta/activity", { type: "session" }, c.auth);
     await h.settle();
     let d = (await h.call("GET", "/api/beta/dashboard", null, c.auth)).data.dashboard;
-    assert.equal(d.activity.logins, 1);
+    assert.equal(d.activity.logins, 2, "the sign-in when joining, plus this one");
     assert.equal(d.activity.sessions, 1);
     assert.equal(d.programme.daysCompleted, 0, "login + session alone never complete a day");
     assert.equal(d.programme.todayCompleted, false);
@@ -282,7 +290,7 @@ test("admin sees each creator's testing progress", async () => {
     assert.equal(r.status, 200);
     assert.equal(r.data.activity.daysCompleted, 1);
     assert.equal(r.data.activity.generations, 1);
-    assert.equal(r.data.activity.logins, 0);
+    assert.equal(r.data.activity.logins, 1, "the sign-in when joining");
   } finally { await h.close(); }
 });
 

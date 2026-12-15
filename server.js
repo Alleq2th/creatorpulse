@@ -162,8 +162,8 @@ app.use("/api", require("./routes/image"));
 app.use("/api", require("./routes/cards"));
 app.use("/api", require("./routes/stockphoto"));
 app.use("/api", require("./routes/usage"));
-// 30-Day Creator Beta Programme: applications, admin review, invitation
-// codes, registration and the 30-day window. See routes/beta.js.
+// 30-Day Creator Beta Programme: applications, admin review, joining with the
+// approved email and the fixed 30-day window. See routes/beta.js.
 app.use("/api", require("./routes/beta")());
 // Short, shareable addresses for the beta pages. Redirects (rather than
 // serving the file here) keep each page's relative links working, and keep
@@ -309,7 +309,7 @@ app.get("/api/health", (_req, res) => {
       adminKey: !!process.env.ADMIN_KEY,
       // Signed-in admins for the beta review screen (comma-separated emails).
       adminEmails: !!String(process.env.ADMIN_EMAILS || "").trim(),
-      // Automatic beta invitation emails (EMAIL_PROVIDER / EMAIL_API_KEY / EMAIL_FROM).
+      // Automatic beta emails (EMAIL_PROVIDER / EMAIL_API_KEY / EMAIL_FROM).
       inviteEmail: require("./lib/inviteMailer").mailerStatus(process.env).configured,
       // Public anon key. Without it /api/auth/reset-password answers 503, so
       // the password-reset flow silently cannot complete -- worth surfacing.

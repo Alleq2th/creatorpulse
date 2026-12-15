@@ -17,6 +17,18 @@ const INACTIVE_AFTER_MS = 3 * DAY_MS; // an active creator with no activity for 
 const MAX_ROWS = 50000;
 
 
+// The end-of-beta question: who would pay, and a few things creators said.
+// "asked" counts everyone who has reached the question (last days or ended).
+function surveySummary(apps, t) {
+  const asked = apps.filter((a) => a.user_id && (a.survey_answered_at || ["completed", "expired"].includes(a.status) ||
+    (a.status === "active" && a.expires_at && Date.parse(a.expires_at) - t <= 3 * DAY_MS)));
+  const answered = apps.filter((a) => a.survey_answered_at);
+  const n = (v) => answered.filter((a) => a.survey_would_pay === v).length;
+  const quotes = answered.filter((a) => a.survey_testimonial).sort((a, b) => String(b.survey_answered_at).localeCompare(String(a.survey_answered_at)))
+    .slice(0, 5).map((a) => ({ name: a.full_name, text: a.survey_testimonial, shareable: !!a.survey_testimonial_ok }));
+  return { asked: asked.length, answered: answered.length, yes: n("yes"), maybe: n("maybe"), no: n("no"), quotes };
+}
+
 function nicheOf(r) { return r.niche === "Other" && r.niche_other ? r.niche_other : r.niche; }
 
 // Words that say nothing on their own, left out when looking for themes.
@@ -42,6 +54,7 @@ const REPORTS = {
   feedback: "Feedback submissions",
   niches: "Niche distribution",
   completion: "Programme completion",
+  survey: "End-of-beta answers",
 };
 
 function createBetaAdminService({ db, now = () => Date.now() }) {
@@ -173,6 +186,7 @@ function createBetaAdminService({ db, now = () => Date.now() }) {
       niches: Object.entries(niches).sort((a, b) => b[1] - a[1]).map(([name, n]) => ({ name, count: n })),
       trend,
       needsAttention: people.filter((p) => p.inactive).sort((a, b) => String(a.lastActiveAt || "").localeCompare(String(b.lastActiveAt || ""))).slice(0, 8),
+      survey: surveySummary(apps, t),
       programme: settings,
       generatedAt: iso(t),
     };
@@ -218,7 +232,7 @@ function createBetaAdminService({ db, now = () => Date.now() }) {
     const { invite_code_hash, ...safe } = app;
     return {
       creator: summary,
-      application: { ...safe, notes: Array.isArray(app.notes) ? app.notes : [], canExtend: !!app.activated_at && app.status !== "registered", canRevoke: ["registered", "active", "completed", "expired"].includes(app.status), canRestore: app.status === "revoked" },
+      application: { ...safe, notes: Array.isArray(app.notes) ? app.notes : [], canExtend: !!app.activated_at && app.status !== "registered", canRevoke: ["registered", "active", "completed", "expired"].includes(app.status), canRestore: app.status === "revoked", canRemind: isLive(app, t) },
       daily,
       generations: (evs || []).filter((e) => e.event_type === "generation").slice(0, 300).map((e) => ({ at: e.created_at, day: e.day_number, tool: e.tool, template: e.template, platform: e.platform, format: e.format })),
       favourites: agg.top,
@@ -317,6 +331,10 @@ function createBetaAdminService({ db, now = () => Date.now() }) {
       }
       header = ["Niche", "Applications", "Approved", "Beta testers", "Active now", "Completed", "Generations", "Average days completed"];
       body = Object.entries(m).sort((a, b) => b[1].applications - a[1].applications).map(([n, x]) => [n, x.applications, x.approved, x.participants, x.active, x.completed, x.generations, x.participants ? Math.round((x.daysCompleted / x.participants) * 10) / 10 : 0]);
+    } else if (type === "survey") {
+      header = ["Answered", "Name", "Email", "Niche", "Status", "Would pay", "Fair price", "In their words", "OK to share"];
+      body = apps.filter((a) => a.survey_answered_at).sort((a, b) => String(b.survey_answered_at).localeCompare(String(a.survey_answered_at)))
+        .map((a) => [a.survey_answered_at, a.full_name, a.email, nicheOf(a), a.status, a.survey_would_pay || "", a.survey_price || "", a.survey_testimonial || "", a.survey_testimonial_ok ? "yes" : "no"]);
     } else {
       header = ["Name", "Email", "Niche", "Status", "Outcome", "Start date", "End date", "Programme days", "Days completed", "Days needed to complete", "Completion %", "Ended on"];
       body = people.map((p) => [p.name, p.email, p.niche, p.status,

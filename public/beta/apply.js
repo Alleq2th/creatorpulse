@@ -28,8 +28,8 @@
   function render() {
     if (st.done) {
       root.innerHTML = '<div class="bt-done"><div class="bt-done-icon">' + B.CHECK + '</div><h2>Application received</h2>' +
-        "<p>Thanks, " + esc(form.fullName.split(" ")[0]) + ". We'll review it and email <b>" + esc(form.email) + "</b> with your invitation code if you're approved. Your 30 days won't start until you activate.</p>" +
-        '<div class="bt-actions"><a class="bt-btn bt-btn-primary" href="../">Back to CreatorPulse</a><a class="bt-btn bt-btn-ghost" href="register.html">I already have a code</a></div></div>';
+        "<p>Thanks, " + esc(form.fullName.split(" ")[0]) + ". We'll review it and let you know at <b>" + esc(form.email) + "</b>. Once you're approved, just join with that email. Your 30 days start when you join, not before.</p>" +
+        '<div class="bt-actions"><a class="bt-btn bt-btn-primary" href="../">Back to CreatorPulse</a><a class="bt-btn bt-btn-ghost" href="register.html">I'm already approved</a></div></div>';
       return;
     }
     var nicheChips = OPTIONS.niches.map(function (n) {

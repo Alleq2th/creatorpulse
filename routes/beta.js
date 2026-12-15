@@ -3,11 +3,13 @@
 //
 // Public:
 //   POST /api/beta/apply              submit an application
-//   POST /api/beta/invite/validate    check an invitation code
-//   POST /api/beta/register           create the account with a code
+//   POST /api/beta/join               { email, password, name? } join with the
+//                                     email you applied with; starts the 30 days
 // Signed-in creator (Authorization: Bearer <token>):
-//   GET  /api/beta/me                 beta status and days left
-//   POST /api/beta/activate           start the 30 days
+//   GET  /api/beta/me                 beta status and days left (joins an
+//                                     approved creator automatically)
+//   POST /api/beta/activate           start the 30 days (older places only)
+//   POST /api/beta/survey             the short end-of-beta question
 //   GET  /api/beta/dashboard          programme progress and real activity
 //   POST /api/beta/activity           { type: "session" } a creation session
 //   GET  /api/beta/feedback           this creator's feedback, newest first
@@ -18,8 +20,8 @@
 //   GET  /api/admin/beta/applications[?status=&q=]
 //   GET  /api/admin/beta/applications/:id
 //   POST /api/admin/beta/applications/:id/status   { status }
-//   POST /api/admin/beta/applications/:id/invite   { send?: boolean }  new code, emailed unless send:false
-//   GET  /api/admin/beta/email                     is automatic invitation email set up?
+//   POST /api/admin/beta/applications/:id/email    send the "you're approved" email again
+//   GET  /api/admin/beta/email                     is automatic email set up?
 //   POST /api/admin/beta/applications/:id/notes    { text }
 //   GET  /api/admin/beta/applications/:id/activity testing progress
 //   GET  /api/admin/beta/feedback[?status=&category=]
@@ -33,16 +35,15 @@
 //   POST /api/admin/beta/applications/:id/extend   { days }
 //   POST /api/admin/beta/applications/:id/revoke   { reason? }
 //   POST /api/admin/beta/applications/:id/restore
-//   POST /api/admin/beta/applications/:id/invite/cancel
-//   GET  /api/admin/beta/codes                     every invitation code (last 4 characters only)
-//   GET  /api/admin/beta/programme                 programme length and completion rule
-//   POST /api/admin/beta/programme                 { programmeDays?, completionPercent? }
+//   POST /api/admin/beta/applications/:id/remind   reminder for an inactive creator
+//   GET  /api/admin/beta/programme                 programme length (fixed 30) and completion rule
+//   POST /api/admin/beta/programme                 { completionPercent }
 //   GET  /api/admin/beta/feedback/insights         recurring complaints
 //   POST /api/admin/beta/feedback/:id/notes        { text }  internal, never shown to creators
 //   GET  /api/admin/beta/reports/:type             CSV download
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
-const { createBetaService, BetaError, NICHES, CONTENT_TYPES, POSTING_FREQUENCIES, BETA_DAYS } = require("../services/betaProgramme");
+const { createBetaService, BetaError, NICHES, CONTENT_TYPES, POSTING_FREQUENCIES, BETA_DAYS, SURVEY_PRICES } = require("../services/betaProgramme");
 const { requireAdmin } = require("../lib/adminAuth");
 const { createMailer } = require("../lib/inviteMailer");
 const { getAuthedUser } = require("../lib/requestAuth");
@@ -75,7 +76,7 @@ function createBetaRouter(opts = {}) {
   const mailer = opts.mailer || createMailer({ env });
   const router = express.Router();
 
-  // Public address for the sign-up link in invitation emails. APP_URL wins,
+  // Public address for links in beta emails. APP_URL wins,
   // then FRONTEND_URL, then the address the admin is using right now.
   function appUrlFor(req) {
     const configured = String(env.APP_URL || env.FRONTEND_URL || "").trim();
@@ -87,7 +88,7 @@ function createBetaRouter(opts = {}) {
   }
 
   const applyLimiter = limiter({ windowMs: 60 * 60 * 1000, max: opts.applyLimit || 8, message: { error: "Too many applications from this connection. Try again in an hour." } });
-  const codeLimiter = limiter({ windowMs: 15 * 60 * 1000, max: opts.codeLimit || 20, message: { error: "Too many code attempts. Try again in 15 minutes." } });
+  const joinLimiter = limiter({ windowMs: 15 * 60 * 1000, max: opts.joinLimit || opts.codeLimit || 20, message: { error: "Too many attempts. Try again in 15 minutes." } });
 
   function service(req) {
     const db = getDb();
@@ -127,7 +128,7 @@ function createBetaRouter(opts = {}) {
   }
 
   // Form options, so the page and the server can never disagree.
-  router.get("/beta/options", (_req, res) => res.json({ niches: NICHES, contentTypes: CONTENT_TYPES, postingFrequencies: POSTING_FREQUENCIES, betaDays: BETA_DAYS }));
+  router.get("/beta/options", (_req, res) => res.json({ niches: NICHES, contentTypes: CONTENT_TYPES, postingFrequencies: POSTING_FREQUENCIES, betaDays: BETA_DAYS, surveyPrices: SURVEY_PRICES }));
 
   router.post("/beta/apply", applyLimiter, wrap(async (req, res) => {
     // Honeypot: a hidden field people never fill. Bots get a quiet success.
@@ -136,17 +137,15 @@ function createBetaRouter(opts = {}) {
     res.status(201).json({ ok: true, application: out });
   }));
 
-  router.post("/beta/invite/validate", codeLimiter, wrap(async (req, res) => {
-    res.json(await service().validateInvite(req.body && req.body.code));
-  }));
-
-  router.post("/beta/register", codeLimiter, wrap(async (req, res) => {
+  router.post("/beta/join", joinLimiter, wrap(async (req, res) => {
     const b = req.body || {};
-    const out = await service().register({ code: b.code, password: b.password, name: b.name });
+    const out = await service().join({ email: b.email, password: b.password, name: b.name });
+    if (out.needsConfirmation) return res.status(202).json({ ok: true, needsConfirmation: true, email: out.email });
     const s = out.session;
     if (s && s.user) dashService().recordEvent(s.user.id, { type: "login" }).catch(() => {});
     res.status(201).json({
       ok: true,
+      needsConfirmation: false,
       beta: out.application,
       // Same shape as /api/auth/login, so the app can open signed in.
       token: s ? s.session.access_token : null,
@@ -165,7 +164,7 @@ function createBetaRouter(opts = {}) {
 
   router.get("/beta/me", wrap(async (req, res) => {
     const user = await creator(req);
-    res.json({ beta: await service().statusForUser(user.id) });
+    res.json({ beta: await service().statusForUser(user.id, user) });
   }));
 
   router.post("/beta/activate", wrap(async (req, res) => {
@@ -173,12 +172,20 @@ function createBetaRouter(opts = {}) {
     res.json({ ok: true, beta: await service().activate(user.id) });
   }));
 
+  router.post("/beta/survey", wrap(async (req, res) => {
+    const user = await creator(req);
+    res.json({ ok: true, beta: await service().submitSurvey(user.id, req.body) });
+  }));
+
   // ── Creator dashboard ──────────────────────────────────────────────────────
   router.get("/beta/dashboard", wrap(async (req, res) => {
     const user = await creator(req);
+    const dashboard = await dashService().dashboard(user);
+    const beta = await service().statusForUser(user.id).catch(() => null);
     res.json({
-      dashboard: await dashService().dashboard(user),
+      dashboard: { ...dashboard, survey: (beta && beta.survey) || null },
       options: {
+        surveyPrices: SURVEY_PRICES,
         categories: dash.FEEDBACK_CATEGORIES,
         statuses: dash.FEEDBACK_STATUSES,
         relatedFeatures: dash.RELATED_FEATURES,
@@ -225,8 +232,11 @@ function createBetaRouter(opts = {}) {
   router.post("/admin/beta/applications/:id/status", admin, wrap(async (req, res) => {
     res.json(await service(req).setStatus(idParam(req), String((req.body && req.body.status) || ""), req.admin.label));
   }));
-  router.post("/admin/beta/applications/:id/invite", admin, wrap(async (req, res) => {
-    res.json(await service(req).regenerateInvite(idParam(req), { send: !(req.body && req.body.send === false) }));
+  router.post("/admin/beta/applications/:id/email", admin, wrap(async (req, res) => {
+    res.json(await service(req).resendApproval(idParam(req)));
+  }));
+  router.post("/admin/beta/applications/:id/remind", admin, wrap(async (req, res) => {
+    res.json(await service(req).sendReminder(idParam(req), req.admin.label));
   }));
   router.post("/admin/beta/applications/:id/notes", admin, wrap(async (req, res) => {
     res.json({ application: await service().addNote(idParam(req), req.body && req.body.text, req.admin.label) });
@@ -268,12 +278,6 @@ function createBetaRouter(opts = {}) {
   }));
   router.post("/admin/beta/applications/:id/restore", admin, wrap(async (req, res) => {
     res.json({ application: await service().restoreAccess(idParam(req), req.admin.label) });
-  }));
-  router.post("/admin/beta/applications/:id/invite/cancel", admin, wrap(async (req, res) => {
-    res.json({ application: await service().revokeInvite(idParam(req), req.admin.label) });
-  }));
-  router.get("/admin/beta/codes", admin, wrap(async (req, res) => {
-    res.json({ codes: await service().listInviteCodes() });
   }));
   router.get("/admin/beta/programme", admin, wrap(async (req, res) => {
     res.json({ programme: await service().programmeSettings() });

@@ -81,7 +81,7 @@ services:
       - key: ADMIN_EMAILS
         sync: false
 
-      # -- Beta invitation emails (optional) --------------------------------
+      # -- Beta emails (optional) -----------------------------------------
       # EMAIL_PROVIDER is one of: resend, sendgrid, brevo, postmark.
       # EMAIL_FROM must be a sender verified with that provider, e.g.
       # "CreatorPulse <beta@yourdomain.com>".
