@@ -26,6 +26,20 @@
 //   POST /api/admin/beta/feedback/:id              { status?, response? }
 //   GET  /api/admin/beta/settings
 //   POST /api/admin/beta/settings                  { whatsappUrl?, welcome?, instructions? }
+// Admin workspace (Task 03):
+//   GET  /api/admin/beta/overview                  programme-wide numbers
+//   GET  /api/admin/beta/creators[?q=&niche=&status=&inactive=1]
+//   GET  /api/admin/beta/creators/:id              profile, daily participation, generation history, feedback
+//   POST /api/admin/beta/applications/:id/extend   { days }
+//   POST /api/admin/beta/applications/:id/revoke   { reason? }
+//   POST /api/admin/beta/applications/:id/restore
+//   POST /api/admin/beta/applications/:id/invite/cancel
+//   GET  /api/admin/beta/codes                     every invitation code (last 4 characters only)
+//   GET  /api/admin/beta/programme                 programme length and completion rule
+//   POST /api/admin/beta/programme                 { programmeDays?, completionPercent? }
+//   GET  /api/admin/beta/feedback/insights         recurring complaints
+//   POST /api/admin/beta/feedback/:id/notes        { text }  internal, never shown to creators
+//   GET  /api/admin/beta/reports/:type             CSV download
 const express = require("express");
 const { createClient } = require("@supabase/supabase-js");
 const { createBetaService, BetaError, NICHES, CONTENT_TYPES, POSTING_FREQUENCIES, BETA_DAYS } = require("../services/betaProgramme");
@@ -33,6 +47,7 @@ const { requireAdmin } = require("../lib/adminAuth");
 const { createMailer } = require("../lib/inviteMailer");
 const { getAuthedUser } = require("../lib/requestAuth");
 const dash = require("../services/betaDashboard");
+const { createBetaAdminService, REPORTS } = require("../services/betaAdmin");
 
 let rateLimit = null;
 try { rateLimit = require("express-rate-limit"); } catch (_) {}
@@ -83,6 +98,11 @@ function createBetaRouter(opts = {}) {
     const db = getDb();
     if (!db) throw new BetaError(503, "The beta programme isn't available right now (database not configured).", "NOT_CONFIGURED");
     return dash.createBetaDashboardService({ db, now });
+  }
+  function adminService() {
+    const db = getDb();
+    if (!db) throw new BetaError(503, "The beta programme isn't available right now (database not configured).", "NOT_CONFIGURED");
+    return createBetaAdminService({ db, now });
   }
   function publicEmailStatus() {
     const st = mailer.status();
@@ -191,7 +211,9 @@ function createBetaRouter(opts = {}) {
   }));
 
   // ── Admin ────────────────────────────────────────────────────────────────
-  const admin = requireAdmin(getDb, env);
+  const adminCheck = requireAdmin(getDb, env);
+  // Admin responses hold creators' personal data: never cache them.
+  const admin = (req, res, next) => { res.set("Cache-Control", "no-store"); adminCheck(req, res, next); };
   router.get("/admin/beta/session", admin, (req, res) => res.json({ ok: true, admin: req.admin.label, email: publicEmailStatus() }));
   router.get("/admin/beta/email", admin, (req, res) => res.json(publicEmailStatus()));
   router.get("/admin/beta/applications", admin, wrap(async (req, res) => {
@@ -214,13 +236,59 @@ function createBetaRouter(opts = {}) {
     res.json({ activity: await dashService().adminActivity(idParam(req)) });
   }));
   router.get("/admin/beta/feedback", admin, wrap(async (req, res) => {
-    const out = await dashService().adminListFeedback({ status: req.query.status, category: req.query.category });
+    const out = await dashService().adminListFeedback({ status: req.query.status, category: req.query.category, applicationId: req.query.applicationId });
     res.json({ ...out, categories: dash.FEEDBACK_CATEGORIES, statuses: dash.FEEDBACK_STATUSES });
   }));
   router.post("/admin/beta/feedback/:id", admin, wrap(async (req, res) => {
     if (!UUID_RE.test(String(req.params.id || ""))) throw new BetaError(404, "Feedback not found.", "NOT_FOUND");
     res.json({ feedback: await dashService().adminUpdateFeedback(req.params.id, req.body, req.admin.label) });
   }));
+  router.get("/admin/beta/feedback/insights", admin, wrap(async (req, res) => {
+    res.json(await adminService().feedbackInsights());
+  }));
+  router.post("/admin/beta/feedback/:id/notes", admin, wrap(async (req, res) => {
+    if (!UUID_RE.test(String(req.params.id || ""))) throw new BetaError(404, "Feedback not found.", "NOT_FOUND");
+    res.json({ feedback: await dashService().adminAddFeedbackNote(req.params.id, req.body && req.body.text, req.admin.label) });
+  }));
+
+  router.get("/admin/beta/overview", admin, wrap(async (req, res) => {
+    res.json(await adminService().overview());
+  }));
+  router.get("/admin/beta/creators", admin, wrap(async (req, res) => {
+    res.json(await adminService().listCreators({ q: req.query.q, niche: req.query.niche, status: req.query.status, inactive: req.query.inactive }));
+  }));
+  router.get("/admin/beta/creators/:id", admin, wrap(async (req, res) => {
+    res.json(await adminService().creatorProfile(idParam(req)));
+  }));
+  router.post("/admin/beta/applications/:id/extend", admin, wrap(async (req, res) => {
+    res.json({ application: await service().extendAccess(idParam(req), req.body && req.body.days, req.admin.label) });
+  }));
+  router.post("/admin/beta/applications/:id/revoke", admin, wrap(async (req, res) => {
+    res.json({ application: await service().revokeAccess(idParam(req), req.body && req.body.reason, req.admin.label) });
+  }));
+  router.post("/admin/beta/applications/:id/restore", admin, wrap(async (req, res) => {
+    res.json({ application: await service().restoreAccess(idParam(req), req.admin.label) });
+  }));
+  router.post("/admin/beta/applications/:id/invite/cancel", admin, wrap(async (req, res) => {
+    res.json({ application: await service().revokeInvite(idParam(req), req.admin.label) });
+  }));
+  router.get("/admin/beta/codes", admin, wrap(async (req, res) => {
+    res.json({ codes: await service().listInviteCodes() });
+  }));
+  router.get("/admin/beta/programme", admin, wrap(async (req, res) => {
+    res.json({ programme: await service().programmeSettings() });
+  }));
+  router.post("/admin/beta/programme", admin, wrap(async (req, res) => {
+    res.json({ programme: await service().saveProgrammeSettings(req.body, req.admin.label) });
+  }));
+  router.get("/admin/beta/reports", admin, (req, res) => res.json({ reports: Object.entries(REPORTS).map(([id, title]) => ({ id, title })) }));
+  router.get("/admin/beta/reports/:type", admin, wrap(async (req, res) => {
+    const out = await adminService().report(String(req.params.type || ""));
+    res.set("Content-Type", "text/csv; charset=utf-8");
+    res.set("Content-Disposition", `attachment; filename="${out.filename}"`);
+    res.send("\ufeff" + out.csv); // BOM so Excel reads names with accents correctly
+  }));
+
   router.get("/admin/beta/settings", admin, wrap(async (req, res) => {
     res.json({ settings: await dashService().adminSettings() });
   }));

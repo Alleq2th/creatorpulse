@@ -147,31 +147,32 @@
     if (D.error && !D.data) return '<div class="bd-card bd-center"><p>' + E(D.error) + '</p><button class="bd-btn bd-btn-ghost" onclick="cpBetaLoad()">Try again</button></div>';
     var d = D.data; if (!d) return "";
     var c = d.creator, p = d.programme, a = d.activity;
-    var started = p.status !== "not_started", ended = p.status === "ended";
+    var started = p.status !== "not_started", ended = p.status === "ended" || p.status === "revoked";
+    var canFb = p.canSubmitFeedback !== false;
 
     var profile = '<section class="bd-profile">' +
       (c.avatarUrl ? '<img class="bd-av" src="' + E(c.avatarUrl) + '" alt="">' : '<div class="bd-av">' + E(initials(c.name)) + "</div>") +
-      '<div class="bd-id"><div class="bd-badge">' + IC.spark + " 30-Day Beta participant</div>" +
+      '<div class="bd-id"><div class="bd-badge">' + IC.spark + " " + E(p.betaDays) + "-Day Beta participant</div>" +
       '<div class="bd-name">' + E(c.name) + "</div>" +
       '<div class="bd-meta">' + (c.tiktok ? "@" + E(c.tiktok) + " · " : "") + '<span class="bd-niche">' + E(c.niche) + "</span></div></div></section>";
 
     var hero;
     if (!started) {
-      hero = '<section class="bd-hero"><div class="bd-kicker">Ready when you are</div><div class="bd-day">30 days</div>' +
-        '<p class="bd-hero-p">Your beta hasn\'t started yet. Your 30 days begin the moment you start, not before.</p>' +
+      hero = '<section class="bd-hero"><div class="bd-kicker">Ready when you are</div><div class="bd-day">' + E(p.betaDays) + ' days</div>' +
+        '<p class="bd-hero-p">Your beta hasn\'t started yet. Your ' + E(p.betaDays) + ' days begin the moment you start, not before.</p>' +
         (D.error ? '<div class="bd-alert">' + E(D.error) + "</div>" : "") +
-        '<button class="bd-btn bd-btn-primary" onclick="cpBetaActivate()"' + (D.activating ? " disabled" : "") + ">" + (D.activating ? "Starting…" : "Start my 30 days") + "</button></section>";
+        '<button class="bd-btn bd-btn-primary" onclick="cpBetaActivate()"' + (D.activating ? " disabled" : "") + ">" + (D.activating ? "Starting…" : "Start my " + E(p.betaDays) + " days") + "</button></section>";
     } else {
       var cells = d.calendar.map(function (x) {
         return '<span class="bd-cell ' + x.state + '" title="Day ' + x.day + (x.date ? " · " + E(fmtDate(x.date, { day: "numeric", month: "short" })) : "") + " · " + x.state + '">' + (x.state === "completed" ? IC.check : x.day) + "</span>";
       }).join("");
       hero = '<section class="bd-hero">' +
-        '<div class="bd-row"><div><div class="bd-kicker">' + (ended ? "Programme complete" : "Programme day") + '</div><div class="bd-day">' + (ended ? "Done" : "Day " + p.currentDay) + '<small> of ' + p.betaDays + "</small></div></div>" +
+        '<div class="bd-row"><div><div class="bd-kicker">' + (ended ? (p.outcome === "completed" ? "Programme complete" : p.outcome === "revoked" ? "Beta access ended" : "Programme ended") : "Programme day") + '</div><div class="bd-day">' + (ended ? (p.outcome === "completed" ? "Done" : "Ended") : "Day " + p.currentDay) + '<small> of ' + p.betaDays + "</small></div></div>" +
         '<div class="bd-ring" style="--p:' + p.progressPercent + '"><div><b>' + p.progressPercent + '%</b><span>complete</span></div></div></div>' +
         '<div class="bd-meter" role="progressbar" aria-label="Days completed" aria-valuemin="0" aria-valuemax="' + p.betaDays + '" aria-valuenow="' + p.daysCompleted + '"><span style="width:' + p.progressPercent + '%"></span><i style="left:' + p.elapsedPercent + '%"></i></div>' +
         '<div class="bd-dates"><span>Started ' + E(fmtDate(p.startDate)) + "</span><span>Ends " + E(fmtDate(p.endDate)) + "</span></div>" +
         '<div class="bd-stats3">' + stat(p.daysCompleted, "days completed") + stat(p.daysRemaining, p.daysRemaining === 1 ? "day remaining" : "days remaining") + stat(p.currentDay || 0, "current day") + "</div>" +
-        '<div class="bd-grid" aria-label="Your 30 testing days">' + cells + "</div>" +
+        '<div class="bd-grid" aria-label="Your ' + E(p.betaDays) + ' testing days">' + cells + "</div>" +
         '<div class="bd-legend"><span><i class="completed"></i>Completed</span><span><i class="today"></i>Today</span><span><i class="missed"></i>Missed</span><span><i class="upcoming"></i>Upcoming</span></div>' +
         "</section>";
     }
@@ -182,6 +183,11 @@
         '<div class="bd-today-ic">' + (p.todayCompleted ? IC.check : IC.spark) + "</div>" +
         '<div class="bd-today-t"><b>' + (p.todayCompleted ? "Day " + p.currentDay + " complete" : "Today's testing isn't done yet") + "</b>" +
         "<span>" + (p.todayCompleted ? "Nice work. Keep creating as much as you like; it all helps." : "Generate at least one piece of content to complete day " + p.currentDay + ". Logging in alone doesn't count.") + "</span></div></section>";
+    }
+    if (ended) {
+      today = '<section class="bd-today done"><div class="bd-today-ic">' + IC.check + '</div><div class="bd-today-t"><b>' +
+        (p.outcome === "completed" ? "Thank you for completing the beta" : p.outcome === "revoked" ? "Your beta access has ended" : "Your beta programme has ended") + "</b>" +
+        "<span>Your account, everything you created and your feedback are all still here, and you can keep using CreatorPulse as normal. Beta-only features like new feedback reports and the testers' group are closed. If you think this is a mistake, contact the CreatorPulse team.</span></div></section>";
     }
     var cta = (started && !ended) ? '<button class="bd-btn bd-btn-primary bd-btn-lg" onclick="cpBetaCreate()">' + IC.plus + " Create Today's Content</button>" : (ended ? "" : "");
 
@@ -194,7 +200,7 @@
     var openFb = (D.feedback || []).filter(function (f) { return f.status !== "resolved" && f.status !== "declined"; }).length;
     var nav = '<section class="bd-nav">' +
       '<button class="bd-tile" onclick="cpBetaGo(\'feedback\')"><span class="bd-tile-ic">' + IC.chat + '</span><span class="bd-tile-t"><b>Feedback centre</b><span>Report bugs, request features, track replies' + (openFb ? " · " + openFb + " open" : "") + "</span></span>" + IC.chev + "</button>" +
-      '<button class="bd-tile" onclick="cpBetaGo(\'community\')"><span class="bd-tile-ic wa">' + IC.users + '</span><span class="bd-tile-t"><b>Community</b><span>Join the beta WhatsApp group</span></span>' + IC.chev + "</button></section>";
+      (canFb ? '<button class="bd-tile" onclick="cpBetaGo(\'community\')"><span class="bd-tile-ic wa">' + IC.users + '</span><span class="bd-tile-t"><b>Community</b><span>Join the beta WhatsApp group</span></span>' + IC.chev + "</button>" : "") + "</section>";
 
     return profile + hero + today + cta + activity + nav;
   }
@@ -218,7 +224,9 @@
     }).join("") + "</div>";
     return head("Feedback centre", "Everything you send, and where it's at.") +
       (D.notice ? '<div class="bd-ok" role="status">' + IC.check + " " + E(D.notice) + "</div>" : "") +
-      '<button class="bd-btn bd-btn-primary" onclick="cpBetaGo(\'feedback-new\')">' + IC.plus + " New feedback</button>" + body;
+      (D.data && D.data.programme && D.data.programme.canSubmitFeedback === false
+        ? '<div class="bd-card bd-center"><p>Your beta programme has ended, so new reports are closed. Your earlier feedback and the team\'s replies are below.</p></div>'
+        : '<button class="bd-btn bd-btn-primary" onclick="cpBetaGo(\'feedback-new\')">' + IC.plus + " New feedback</button>") + body;
   }
 
   function fieldErr(k) { return D.fields[k] ? '<div class="bd-ferr">' + E(D.fields[k]) + "</div>" : ""; }

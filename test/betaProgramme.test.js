@@ -138,9 +138,12 @@ test("full flow: apply -> approve -> code -> register -> activate", async () => 
     assert.equal(ended.betaStatus, "expired");
     assert.equal(ended.remainingDays, 0);
 
-    // Admin sees the final state
+    // Admin sees the final state: the programme was closed automatically as
+    // expired (no testing days completed), and nothing was deleted.
     const after = await h.call("GET", `/api/admin/beta/applications/${id}`, null, h.admin);
-    assert.equal(after.data.application.status, "active");
+    assert.equal(after.data.application.status, "expired");
+    assert.ok(after.data.application.completed_at);
+    assert.ok(after.data.application.user_id, "account link kept");
     assert.equal(after.data.application.beta.betaStatus, "expired");
     assert.deepEqual(after.data.application.allowedTransitions, [], "past review, can't be flipped back");
   } finally { await h.close(); }
