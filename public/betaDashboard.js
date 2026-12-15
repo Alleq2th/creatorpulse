@@ -189,6 +189,7 @@
         (p.outcome === "completed" ? "Thank you for completing the beta" : p.outcome === "revoked" ? "Your beta access has ended" : "Your beta programme has ended") + "</b>" +
         "<span>Your account, everything you created and your feedback are all still here, and you can keep using CreatorPulse as normal. Beta-only features like new feedback reports and the testers' group are closed. If you think this is a mistake, contact the CreatorPulse team.</span></div></section>";
     }
+    var survey = surveyCard(d);
     var cta = (started && !ended) ? '<button class="bd-btn bd-btn-primary bd-btn-lg" onclick="cpBetaCreate()">' + IC.plus + " Create Today's Content</button>" : (ended ? "" : "");
 
     var activity = started ? '<section class="bd-card"><div class="bd-card-h"><h2>Your activity</h2><span>All time</span></div>' +
@@ -202,8 +203,43 @@
       '<button class="bd-tile" onclick="cpBetaGo(\'feedback\')"><span class="bd-tile-ic">' + IC.chat + '</span><span class="bd-tile-t"><b>Feedback centre</b><span>Report bugs, request features, track replies' + (openFb ? " · " + openFb + " open" : "") + "</span></span>" + IC.chev + "</button>" +
       (canFb ? '<button class="bd-tile" onclick="cpBetaGo(\'community\')"><span class="bd-tile-ic wa">' + IC.users + '</span><span class="bd-tile-t"><b>Community</b><span>Join the beta WhatsApp group</span></span>' + IC.chev + "</button>" : "") + "</section>";
 
-    return profile + hero + today + cta + activity + nav;
+    return profile + hero + survey + today + cta + activity + nav;
   }
+
+  // The short end-of-beta question: shown in the last few days and after the
+  // programme ends, until answered. One required answer, two optional ones.
+  var PAY = [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]];
+  function surveyCard(d) {
+    var sv = D.sv || (D.sv = { wouldPay: "", price: "", testimonial: "", ok: false, sending: false, error: "", done: false });
+    if (sv.done) return '<section class="bd-card bd-survey"><div class="bd-ok" role="status">' + IC.check + " Thank you! Your answer helps us shape what comes next.</div></section>";
+    if (!d.survey || !d.survey.due) return "";
+    var prices = (D.options && D.options.surveyPrices) || [];
+    return '<section class="bd-card bd-survey"><div class="bd-card-h"><h2>One quick question</h2><span>30 seconds</span></div>' +
+      '<p class="bd-sub" style="margin:0 0 10px">Your beta is nearly over. Would you pay to keep using CreatorPulse after it ends?</p>' +
+      '<div class="bd-chips">' + PAY.map(function (x) { return '<button type="button" class="bd-chip" aria-pressed="' + (sv.wouldPay === x[0]) + '" onclick="cpBetaSurvey(\'wouldPay\',\'' + x[0] + '\')">' + x[1] + "</button>"; }).join("") + "</div>" +
+      (sv.wouldPay && sv.wouldPay !== "no" && prices.length ? '<p class="bd-sub" style="margin:14px 0 8px">What would feel like a fair price? <small>(optional)</small></p><div class="bd-chips">' + prices.map(function (x) { return '<button type="button" class="bd-chip" aria-pressed="' + (sv.price === x) + '" onclick="cpBetaSurvey(\'price\',' + E(JSON.stringify(x)) + ')">' + E(x) + "</button>"; }).join("") + "</div>" : "") +
+      '<p class="bd-sub" style="margin:14px 0 8px">In one sentence, what did CreatorPulse do for you? <small>(optional)</small></p>' +
+      '<textarea class="bd-input" rows="3" maxlength="600" placeholder="e.g. It cut my posting time in half." oninput="cpBetaSurvey(\'testimonial\',this.value,true)">' + E(sv.testimonial) + "</textarea>" +
+      '<label class="bd-check" style="display:flex;gap:8px;align-items:flex-start;margin:10px 0 4px;font-size:13px"><input type="checkbox"' + (sv.ok ? " checked" : "") + ' onchange="cpBetaSurvey(\'ok\',this.checked,true)"> You can share this with my name on the CreatorPulse website.</label>' +
+      (sv.error ? '<div class="bd-alert">' + E(sv.error) + "</div>" : "") +
+      '<button class="bd-btn bd-btn-primary" style="margin-top:10px" onclick="cpBetaSurveySend()"' + (sv.sending || !sv.wouldPay ? " disabled" : "") + ">" + (sv.sending ? "Sending…" : "Send answer") + "</button></section>";
+  }
+  window.cpBetaSurvey = function (k, v, quiet) {
+    var sv = D.sv; if (!sv) return;
+    sv[k] = v; sv.error = "";
+    if (k === "wouldPay" && v === "no") sv.price = "";
+    if (!quiet) rerender();
+  };
+  window.cpBetaSurveySend = async function () {
+    var sv = D.sv; if (!sv || sv.sending || !sv.wouldPay) return;
+    sv.sending = true; sv.error = ""; rerender();
+    var r = await call("/api/beta/survey", { method: "POST", body: { wouldPay: sv.wouldPay, price: sv.price, testimonial: sv.testimonial, testimonialOk: !!sv.ok } });
+    sv.sending = false;
+    if (!r.ok) { sv.error = r.data.error || "Couldn't send. Try again."; rerender(); return; }
+    sv.done = true;
+    if (D.data) D.data.survey = r.data.beta && r.data.beta.survey;
+    rerender();
+  };
 
   function recentBars(days) {
     var max = 1;

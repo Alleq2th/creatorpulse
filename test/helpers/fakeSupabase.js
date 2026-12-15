@@ -1,6 +1,8 @@
 // In-memory stand-in for the parts of supabase-js the beta programme uses:
 // table queries (select / insert / update with eq, in, is, order, limit) and
-// auth (admin.createUser / deleteUser, getUser, signInWithPassword).
+// auth (signUp, admin.createUser / deleteUser, getUser, signInWithPassword).
+// Set auth._confirmRequired = true to act like a project with email
+// confirmation switched on (signUp then returns no session).
 // It enforces the same unique rules as docs/sql/beta_programme.sql so the
 // race and duplicate paths can be tested.
 const crypto = require("crypto");
@@ -116,6 +118,21 @@ function createFakeSupabase() {
       },
       async deleteUser(id) { users.delete(id); return { data: {}, error: null }; },
     },
+    _confirmRequired: false,
+    // Like Supabase: with confirmation off, a taken email is an error; with it
+    // on, a taken email returns a user with no identities and no session.
+    async signUp({ email, password, options }) {
+      const e = String(email).toLowerCase();
+      for (const u of users.values()) if (u.email === e) {
+        if (auth._confirmRequired) return { data: { user: { id: crypto.randomUUID(), email: e, identities: [] }, session: null }, error: null };
+        return { data: { user: null, session: null }, error: { status: 422, code: "user_already_exists", message: "User already registered" } };
+      }
+      const u = { id: crypto.randomUUID(), email: e, password, user_metadata: (options && options.data) || {}, confirmed: !auth._confirmRequired };
+      users.set(u.id, u);
+      if (auth._confirmRequired) return { data: { user: { ...pub(u), identities: [{ id: u.id }] }, session: null }, error: null };
+      return { data: { user: { ...pub(u), identities: [{ id: u.id }] }, session: issue(u) }, error: null };
+    },
+    _confirm(email) { for (const u of users.values()) if (u.email === String(email).toLowerCase()) u.confirmed = true; },
     async getUser(token) {
       const id = tokens.get(token);
       const u = id && users.get(id);
@@ -123,6 +140,7 @@ function createFakeSupabase() {
     },
     async signInWithPassword({ email, password }) {
       for (const u of users.values()) {
+        if (u.email === String(email).toLowerCase() && u.password === password && u.confirmed === false) return { data: { user: null, session: null }, error: { status: 400, code: "email_not_confirmed", message: "Email not confirmed" } };
         if (u.email === String(email).toLowerCase() && u.password === password) return { data: { user: pub(u), session: issue(u) }, error: null };
       }
       return { data: { user: null, session: null }, error: { status: 400, message: "Invalid login credentials" } };

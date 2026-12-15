@@ -1,6 +1,7 @@
-// 30-Day Creator Beta Programme: application -> admin approval -> invitation
-// code -> registration -> activation, run end to end over HTTP against an
-// in-memory Supabase stand-in, plus the rules each step enforces.
+// 30-Day Creator Beta Programme: application -> admin approval -> join with
+// the same email (30 days start) -> expiry, run end to end over HTTP against
+// an in-memory Supabase stand-in, plus the rules each step enforces.
+// There are no invitation codes.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -36,7 +37,7 @@ async function startApp({ env, clock } = {}) {
     now: () => (clock ? clock() : t.now),
     env: env || { ADMIN_KEY, ADMIN_EMAILS: "boss@creatorpulse.app" },
     applyLimit: 1000,
-    codeLimit: 1000,
+    joinLimit: 1000,
   }));
   const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -50,7 +51,7 @@ async function startApp({ env, clock } = {}) {
   return { db, t, call, admin, close: () => new Promise((r) => server.close(r)) };
 }
 
-test("full flow: apply -> approve -> code -> register -> activate", async () => {
+test("full flow: apply -> approve -> join with email -> 30 days -> expiry", async () => {
   const h = await startApp();
   try {
     // 1. Apply
@@ -62,90 +63,128 @@ test("full flow: apply -> approve -> code -> register -> activate", async () => 
     assert.equal(row.tiktok_username, "ada.makes", "leading @ is dropped");
     assert.equal(row.user_id, undefined, "no account yet");
 
-    // 2. Admin sees it and approves; a code comes back once
+    // Can't join before approval
+    const early = await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "correct horse" });
+    assert.equal(early.status, 409);
+    assert.equal(early.data.code, "PENDING");
+    assert.equal(h.db._users.size, 0, "no account created while pending");
+
+    // 2. Admin reviews, adds a note and approves. No code is made.
     const list = await h.call("GET", "/api/admin/beta/applications?status=pending", null, h.admin);
     assert.equal(list.status, 200);
     assert.equal(list.data.applications.length, 1);
     assert.equal(list.data.counts.pending, 1);
-    assert.equal(list.data.applications[0].invite_code_hash, undefined, "hash never leaves the server");
     const id = list.data.applications[0].id;
-
     const note = await h.call("POST", `/api/admin/beta/applications/${id}/notes`, { text: "Strong tech niche, approve." }, h.admin);
     assert.equal(note.status, 200);
-    assert.equal(note.data.application.notes.length, 1);
     assert.equal(note.data.application.notes[0].by, "admin key");
-
     const approved = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, h.admin);
     assert.equal(approved.status, 200, JSON.stringify(approved.data));
-    const code = approved.data.inviteCode;
-    assert.match(code, /^CPB-[A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
     assert.equal(approved.data.application.status, "approved");
-    assert.equal(approved.data.application.invite_code_hint, code.slice(-4));
-    assert.notEqual(h.db._tables.beta_applications[0].invite_code_hash, code, "only a hash is stored");
+    assert.equal(approved.data.inviteCode, undefined, "no invitation code");
+    assert.equal(approved.data.email.status, "not_configured");
 
-    // 3. Creator validates the code (typed sloppily)
-    const typed = code.toLowerCase().replace(/-/g, " ");
-    const valid = await h.call("POST", "/api/beta/invite/validate", { code: typed });
-    assert.equal(valid.status, 200, JSON.stringify(valid.data));
-    assert.equal(valid.data.email, "ada@example.com");
-    assert.equal(valid.data.fullName, "Ada Lovelace");
+    // Someone else's email can't join
+    const stranger = await h.call("POST", "/api/beta/join", { email: "nobody@example.com", password: "correct horse" });
+    assert.equal(stranger.status, 404);
+    assert.equal(stranger.data.code, "NO_APPLICATION");
+    // Weak password: nothing created
+    assert.equal((await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "short" })).status, 400);
+    assert.equal(h.db._users.size, 0);
 
-    // 4. Register: account created for the application's email and linked
-    const reg = await h.call("POST", "/api/beta/register", { code, password: "correct horse", name: "Ada L.", email: "attacker@evil.test" });
-    assert.equal(reg.status, 201, JSON.stringify(reg.data));
-    assert.ok(reg.data.token, "comes back signed in");
-    assert.equal(reg.data.user.email, "ada@example.com", "email comes from the application, not the request");
-    assert.equal(reg.data.user.name, "Ada L.");
-    assert.equal(reg.data.beta.status, "registered");
-    assert.equal(reg.data.beta.activatedAt, null, "30 days have NOT started at registration");
+    // 3. Join a few days later with the same email (typed with capitals):
+    //    account created, linked, signed in, and the 30 days start now.
+    h.t.now += 3 * DAY;
+    const joinAt = h.t.now;
+    const joined = await h.call("POST", "/api/beta/join", { email: " ADA@example.com ", password: "correct horse", name: "Ada L." });
+    assert.equal(joined.status, 201, JSON.stringify(joined.data));
+    assert.ok(joined.data.token, "comes back signed in");
+    assert.equal(joined.data.user.email, "ada@example.com");
+    assert.equal(joined.data.user.name, "Ada L.");
+    assert.equal(joined.data.beta.status, "active");
+    assert.equal(Date.parse(joined.data.beta.activatedAt), joinAt, "30 days start when they join, not when they applied");
+    assert.equal(Date.parse(joined.data.beta.expiresAt), joinAt + 30 * DAY);
+    assert.equal(joined.data.beta.remainingDays, 30);
     const stored = h.db._tables.beta_applications[0];
-    assert.equal(stored.status, "registered");
+    assert.equal(stored.status, "active");
     assert.ok(stored.user_id);
-    assert.equal(stored.invite_code_hash, null, "code is single use");
+    assert.equal(stored.programme_days, 30);
     assert.equal(h.db._users.get(stored.user_id).email, "ada@example.com");
     assert.equal(h.db._users.size, 1, "one auth user, no duplicate user table");
 
-    // Code can't be reused
-    const again = await h.call("POST", "/api/beta/register", { code, password: "another pass" });
-    assert.equal(again.status, 404);
-
-    const auth = { Authorization: `Bearer ${reg.data.token}` };
-    const me1 = await h.call("GET", "/api/beta/me", null, auth);
-    assert.equal(me1.data.beta.status, "registered");
-    assert.equal(me1.data.beta.remainingDays, 30);
-
-    // 5. Activate a few days later: the 30 days start now
-    h.t.now += 3 * DAY;
-    const activateAt = h.t.now;
-    const act = await h.call("POST", "/api/beta/activate", null, auth);
-    assert.equal(act.status, 200, JSON.stringify(act.data));
-    assert.equal(act.data.beta.status, "active");
-    assert.equal(act.data.beta.betaStatus, "active");
-    assert.equal(Date.parse(act.data.beta.activatedAt), activateAt);
-    assert.equal(Date.parse(act.data.beta.expiresAt), activateAt + 30 * DAY);
-    assert.equal(act.data.beta.remainingDays, 30);
-
-    // Activating twice changes nothing
+    // Joining again doesn't restart anything
     h.t.now += DAY;
-    const act2 = await h.call("POST", "/api/beta/activate", null, auth);
-    assert.equal(Date.parse(act2.data.beta.activatedAt), activateAt);
+    const again = await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "correct horse" });
+    assert.equal(again.status, 409);
+    assert.equal(again.data.code, "ALREADY_JOINED");
+    assert.equal(Date.parse(h.db._tables.beta_applications[0].activated_at), joinAt);
 
-    // Remaining days count down, then it expires
-    h.t.now = activateAt + 10 * DAY + 1000;
+    // The normal login works for the beta account
+    const auth = { Authorization: `Bearer ${joined.data.token}` };
+    h.t.now = joinAt + 10 * DAY + 1000;
     assert.equal((await h.call("GET", "/api/beta/me", null, auth)).data.beta.remainingDays, 20);
-    h.t.now = activateAt + 30 * DAY + 1;
+    h.t.now = joinAt + 30 * DAY + 1;
     const ended = (await h.call("GET", "/api/beta/me", null, auth)).data.beta;
     assert.equal(ended.betaStatus, "expired");
     assert.equal(ended.remainingDays, 0);
+    assert.equal(ended.survey.due, true, "the end-of-beta question shows once it ends");
 
-    // Admin sees the final state: the programme was closed automatically as
-    // expired (no testing days completed), and nothing was deleted.
+    // Admin sees the final state, nothing deleted.
     const after = await h.call("GET", `/api/admin/beta/applications/${id}`, null, h.admin);
     assert.equal(after.data.application.status, "expired");
     assert.ok(after.data.application.completed_at);
     assert.ok(after.data.application.user_id, "account link kept");
-    assert.equal(after.data.application.beta.betaStatus, "expired");
     assert.deepEqual(after.data.application.allowedTransitions, [], "past review, can't be flipped back");
+  } finally { await h.close(); }
+});
+
+test("signing in normally with an approved email joins the beta automatically", async () => {
+  const h = await startApp();
+  try {
+    // Ada already has a regular CreatorPulse account.
+    h.db._addUser("ada@example.com", "regular-pass");
+    await h.call("POST", "/api/beta/apply", APPLICATION);
+    const id = h.db._tables.beta_applications[0].id;
+    const { data } = await h.db.auth.signInWithPassword({ email: "ada@example.com", password: "regular-pass" });
+    const auth = { Authorization: `Bearer ${data.session.access_token}` };
+    // Not approved yet: nothing happens
+    assert.equal((await h.call("GET", "/api/beta/me", null, auth)).data.beta, null);
+    await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, h.admin);
+    h.t.now += 2 * DAY;
+    // The app checks beta status after every sign-in: that joins her.
+    const me = await h.call("GET", "/api/beta/me", null, auth);
+    assert.equal(me.data.beta.status, "active");
+    assert.equal(Date.parse(me.data.beta.activatedAt), h.t.now);
+    assert.equal(me.data.beta.betaDays, 30);
+    assert.equal(h.db._users.size, 1, "her existing account is used");
+    // A different signed-in account can't take her place
+    h.db._addUser("other@example.com", "pw123456");
+    const o = await h.db.auth.signInWithPassword({ email: "other@example.com", password: "pw123456" });
+    assert.equal((await h.call("GET", "/api/beta/me", null, { Authorization: `Bearer ${o.data.session.access_token}` })).data.beta, null);
+  } finally { await h.close(); }
+});
+
+test("with email confirmation on, joining waits until the email is confirmed", async () => {
+  const h = await startApp();
+  try {
+    h.db.auth._confirmRequired = true;
+    await h.call("POST", "/api/beta/apply", APPLICATION);
+    const id = h.db._tables.beta_applications[0].id;
+    await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, h.admin);
+    const j = await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "correct horse" });
+    assert.equal(j.status, 202, JSON.stringify(j.data));
+    assert.equal(j.data.needsConfirmation, true);
+    assert.equal(j.data.token, undefined, "not signed in yet");
+    const row = h.db._tables.beta_applications[0];
+    assert.equal(row.status, "approved", "nothing linked or started before the email is confirmed");
+    assert.ok(!row.user_id);
+    // They confirm and sign in: the beta starts then.
+    h.t.now += DAY;
+    h.db.auth._confirm("ada@example.com");
+    const { data } = await h.db.auth.signInWithPassword({ email: "ada@example.com", password: "correct horse" });
+    const me = await h.call("GET", "/api/beta/me", null, { Authorization: `Bearer ${data.session.access_token}` });
+    assert.equal(me.data.beta.status, "active");
+    assert.equal(Date.parse(me.data.beta.activatedAt), h.t.now);
   } finally { await h.close(); }
 });
 
@@ -203,55 +242,33 @@ test("admin endpoints are protected", async () => {
   } finally { await off.close(); }
 });
 
-test("rejecting, reopening and regenerating codes", async () => {
+test("rejecting and reopening; rejected or withdrawn creators can't join", async () => {
   const h = await startApp();
   try {
     await h.call("POST", "/api/beta/apply", APPLICATION);
     const id = h.db._tables.beta_applications[0].id;
-
     const rej = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "rejected" }, h.admin);
     assert.equal(rej.data.application.status, "rejected");
-    assert.equal(rej.data.inviteCode, null);
+    const no = await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "correct horse" });
+    assert.equal(no.status, 403);
+    assert.equal(no.data.code, "REJECTED");
+    assert.equal(h.db._users.size, 0);
     // A rejected creator may apply again
     assert.equal((await h.call("POST", "/api/beta/apply", APPLICATION)).status, 201);
     // ...but the old one can't be reopened while the new one is open
-    const reopen = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "pending" }, h.admin);
-    assert.equal(reopen.status, 409);
+    assert.equal((await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "pending" }, h.admin)).status, 409);
 
     const id2 = h.db._tables.beta_applications[1].id;
-    const a = await h.call("POST", `/api/admin/beta/applications/${id2}/status`, { status: "approved" }, h.admin);
-    const first = a.data.inviteCode;
-    const regen = await h.call("POST", `/api/admin/beta/applications/${id2}/invite`, null, h.admin);
-    assert.notEqual(regen.data.inviteCode, first);
-    assert.equal((await h.call("POST", "/api/beta/invite/validate", { code: first })).status, 404, "old code stops working");
-    assert.equal((await h.call("POST", "/api/beta/invite/validate", { code: regen.data.inviteCode })).status, 200);
-
-    // Withdrawing approval kills the code
+    await h.call("POST", `/api/admin/beta/applications/${id2}/status`, { status: "approved" }, h.admin);
+    // Withdrawing approval stops them joining
     await h.call("POST", `/api/admin/beta/applications/${id2}/status`, { status: "rejected" }, h.admin);
-    assert.equal((await h.call("POST", "/api/beta/invite/validate", { code: regen.data.inviteCode })).status, 404);
-
-    // Can't jump straight to registered/active, or issue codes for pending
+    assert.equal((await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "correct horse" })).status, 403);
+    // Can't jump straight to active
     assert.equal((await h.call("POST", `/api/admin/beta/applications/${id2}/status`, { status: "active" }, h.admin)).status, 409);
-    await h.call("POST", `/api/admin/beta/applications/${id2}/status`, { status: "pending" }, h.admin);
-    assert.equal((await h.call("POST", `/api/admin/beta/applications/${id2}/invite`, null, h.admin)).status, 409);
     assert.equal((await h.call("GET", "/api/admin/beta/applications/not-a-uuid", null, h.admin)).status, 404);
-  } finally { await h.close(); }
-});
-
-test("invitation codes expire and are checked before anything is created", async () => {
-  const h = await startApp();
-  try {
-    await h.call("POST", "/api/beta/apply", APPLICATION);
-    const id = h.db._tables.beta_applications[0].id;
-    const { data } = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, h.admin);
-    assert.equal((await h.call("POST", "/api/beta/invite/validate", { code: "hello" })).status, 400);
+    // The invitation-code endpoints are gone
     assert.equal((await h.call("POST", "/api/beta/invite/validate", { code: "CPB-AAAA-AAAA-AAAA" })).status, 404);
-    assert.equal((await h.call("POST", "/api/beta/register", { code: data.inviteCode, password: "short" })).status, 400);
-    assert.equal(h.db._users.size, 0, "weak password -> no account created");
-    h.t.now += (beta.INVITE_VALID_DAYS * DAY) + 1;
-    const expired = await h.call("POST", "/api/beta/register", { code: data.inviteCode, password: "long enough pw" });
-    assert.equal(expired.status, 410);
-    assert.equal(h.db._users.size, 0);
+    assert.equal((await h.call("POST", "/api/beta/register", { code: "CPB-AAAA-AAAA-AAAA", password: "long enough" })).status, 404);
   } finally { await h.close(); }
 });
 
@@ -261,26 +278,27 @@ test("an existing regular account can join with its own password, not someone el
     h.db._addUser("ada@example.com", "my-old-password", { name: "Ada", niches: ["Tech"] });
     await h.call("POST", "/api/beta/apply", APPLICATION);
     const id = h.db._tables.beta_applications[0].id;
-    const { data } = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, h.admin);
+    await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, h.admin);
 
-    const wrong = await h.call("POST", "/api/beta/register", { code: data.inviteCode, password: "guessing-123" });
+    const wrong = await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "guessing-123" });
     assert.equal(wrong.status, 409);
     assert.equal(wrong.data.code, "ACCOUNT_EXISTS");
     assert.equal(h.db._tables.beta_applications[0].status, "approved", "nothing linked");
 
-    const right = await h.call("POST", "/api/beta/register", { code: data.inviteCode, password: "my-old-password" });
+    const right = await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "my-old-password" });
     assert.equal(right.status, 201, JSON.stringify(right.data));
     assert.deepEqual(right.data.user.niches, ["Tech"], "their existing profile is kept");
+    assert.equal(right.data.beta.status, "active");
     assert.equal(h.db._users.size, 1, "no second account");
   } finally { await h.close(); }
 });
 
-test("two registrations racing for one code: only one wins, the loser's account is removed", async () => {
+test("two joins racing for one place: only one wins, the loser's new account is removed", async () => {
   const db = createFakeSupabase();
   const svc = beta.createBetaService({ db, authDb: db });
   await svc.submitApplication(APPLICATION);
   const id = db._tables.beta_applications[0].id;
-  const { inviteCode } = await svc.setStatus(id, "approved", "t");
+  await svc.setStatus(id, "approved", "t");
   // Simulate the other request winning between our check and our claim.
   const realFrom = db.from;
   let raced = false;
@@ -288,32 +306,24 @@ test("two registrations racing for one code: only one wins, the loser's account 
     const b = realFrom(t);
     const realUpdate = b.update;
     b.update = (patch) => {
-      if (patch.status === "registered" && !raced) {
+      if (patch.status === "active" && patch.user_id && !raced) {
         raced = true;
-        db._tables.beta_applications[0].status = "registered";
+        db._tables.beta_applications[0].status = "active";
         db._tables.beta_applications[0].user_id = "someone-else";
       }
       return realUpdate(patch);
     };
     return b;
   };
-  await assert.rejects(svc.register({ code: inviteCode, password: "long enough pw" }), (e) => e.status === 409 && e.code === "CODE_USED");
+  await assert.rejects(svc.join({ email: "ada@example.com", password: "long enough pw" }), (e) => e.status === 409 && e.code === "ALREADY_JOINED");
   assert.equal(db._users.size, 0, "account created for the losing request is deleted");
 });
 
-test("unit: code format, normalising and hashing", () => {
-  const seen = new Set();
-  for (let i = 0; i < 500; i++) {
-    const c = beta.generateInviteCode();
-    assert.match(c, /^CPB-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}(-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}){2}$/);
-    seen.add(c);
-  }
-  assert.equal(seen.size, 500);
-  assert.equal(beta.normalizeInviteCode(" cpb abcd efgh jkmn "), "CPB-ABCD-EFGH-JKMN");
-  assert.equal(beta.normalizeInviteCode("ABCDEFGHJKMN"), "CPB-ABCD-EFGH-JKMN");
-  assert.equal(beta.normalizeInviteCode("CPB-ABCD-EFGH-JKM0"), null, "0 is not in the alphabet");
-  assert.equal(beta.hashInviteCode("CPB-ABCD-EFGH-JKMN"), beta.hashInviteCode("CPB-ABCD-EFGH-JKMN"));
-  assert.equal(beta.hashInviteCode("CPB-ABCD-EFGH-JKMN").length, 64);
+test("the programme is always 30 days and the service has no invitation codes", () => {
+  assert.equal(beta.BETA_DAYS, 30);
+  for (const fn of ["generateInviteCode", "normalizeInviteCode", "hashInviteCode"]) assert.equal(beta[fn], undefined, fn);
+  const svc = beta.createBetaService({ db: createFakeSupabase() });
+  for (const fn of ["register", "validateInvite", "issueInvite", "listInvites", "cancelInvite"]) assert.equal(svc[fn], undefined, fn);
 });
 
 test("unit: betaSummary counts whole days and reports expiry", () => {
@@ -348,6 +358,7 @@ test("welcome screen keeps the regular account flow and adds Apply for Demo Acce
   assert.match(body, />Apply for Demo Access</);
   assert.match(body, /href="beta\/apply\.html"/);
   assert.match(body, /href="beta\/register\.html"/);
+  assert.doesNotMatch(body, /invitation code/i, "no invitation codes on the welcome screen");
 });
 
 test("beta pages exist and the application form asks for every field", () => {
@@ -359,6 +370,10 @@ test("beta pages exist and the application form asks for every field", () => {
   const admin = read("public/beta/admin.js");
   assert.match(admin, /sessionStorage/, "admin key kept for the tab only");
   assert.doesNotMatch(admin, /\?key=/, "admin key never in a URL");
+  assert.match(admin, /\/api\/auth\/login/, "admins can sign in with their normal email and password");
+  for (const f of ["public/beta/apply.js", "public/beta/apply.html", "public/beta/register.js", "public/beta/register.html", "public/beta/admin.js"]) {
+    assert.doesNotMatch(read(f), /invitation code|inviteCode|invite\/validate/i, f + " has no invitation-code flow");
+  }
 });
 
 test("migration: one table, RLS on, linked to auth.users", () => {

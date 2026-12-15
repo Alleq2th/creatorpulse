@@ -49,10 +49,15 @@ async function start() {
   async function creator(over = {}) {
     const id = await apply(over);
     const ok = await call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, admin);
-    const reg = await call("POST", "/api/beta/register", { code: ok.data.inviteCode, password: "goodpassword" });
+    assert.equal(ok.status, 200, JSON.stringify(ok.data));
+    const row = db._tables.beta_applications.find((a) => a.id === id);
+    const reg = await call("POST", "/api/beta/join", { email: row.email, password: "goodpassword" });
     assert.equal(reg.status, 201, JSON.stringify(reg.data));
     const auth = { Authorization: `Bearer ${reg.data.token}` };
-    if (over.activate !== false) assert.equal((await call("POST", "/api/beta/activate", null, auth)).status, 200);
+    // Joining starts the 30 days at once. A creator who signed up under the
+    // old invitation-code flow but never started is "registered": recreate
+    // that state when a test needs it.
+    if (!(over.activate !== false)) Object.assign(row, { status: "registered", activated_at: null, expires_at: null, programme_days: null });
     await settle();
     return { id, auth };
   }
@@ -68,14 +73,14 @@ test("admin data needs a verified admin; beta creators and strangers are refused
   const h = await start();
   try {
     const c = await h.creator();
-    const paths = ["/api/admin/beta/overview", "/api/admin/beta/creators", `/api/admin/beta/creators/${c.id}`, "/api/admin/beta/codes", "/api/admin/beta/programme", "/api/admin/beta/feedback/insights", "/api/admin/beta/reports/participation"];
+    const paths = ["/api/admin/beta/overview", "/api/admin/beta/creators", `/api/admin/beta/creators/${c.id}`, "/api/admin/beta/programme", "/api/admin/beta/feedback/insights", "/api/admin/beta/reports/participation"];
     for (const p of paths) {
       assert.equal((await h.call("GET", p)).status, 401, p + " without credentials");
       assert.equal((await h.call("GET", p, null, { "x-admin-key": "wrong" })).status, 401, p + " with a wrong key");
       const asCreator = await h.call("GET", p, null, c.auth);
       assert.ok([401, 403].includes(asCreator.status), p + " as a beta creator: " + asCreator.status);
     }
-    for (const p of [`/api/admin/beta/applications/${c.id}/extend`, `/api/admin/beta/applications/${c.id}/revoke`, "/api/admin/beta/programme"]) {
+    for (const p of [`/api/admin/beta/applications/${c.id}/extend`, `/api/admin/beta/applications/${c.id}/revoke`, `/api/admin/beta/applications/${c.id}/remind`, "/api/admin/beta/programme"]) {
       const r = await h.call("POST", p, { days: 5 }, c.auth);
       assert.ok([401, 403].includes(r.status), p);
     }
@@ -163,14 +168,12 @@ test("creators: search, niche filter, profile with daily participation and histo
 test("programme end: expired or completed automatically, beta-only access stops, nothing is deleted", async () => {
   const h = await start();
   try {
-    const save = await h.call("POST", "/api/admin/beta/programme", { programmeDays: 10, completionPercent: 50 }, h.admin);
-    assert.equal(save.status, 200, JSON.stringify(save.data));
     const done = await h.creator({ fullName: "Done Creator" });
     const lazy = await h.creator({ fullName: "Lazy Creator" });
-    for (let d = 0; d < 5; d++) { await h.generate(done); h.t.now += DAY; }
+    for (let d = 0; d < 15; d++) { await h.generate(done); h.t.now += DAY; } // 15 of 30 = 50%
     assert.equal((await h.feedback(lazy)).status, 201);
     const before = { events: h.db._tables.beta_activity_events.length, fb: h.db._tables.beta_feedback.length };
-    h.t.now += 6 * DAY; // past the 10-day window
+    h.t.now += 16 * DAY; // past the 30-day window
 
     const list = await h.call("GET", "/api/admin/beta/creators", null, h.admin);
     const by = Object.fromEntries(list.data.creators.map((x) => [x.name, x]));
@@ -228,41 +231,77 @@ test("revoke and restore beta access; registered-but-not-started creators can be
   } finally { await h.close(); }
 });
 
-test("programme settings: validated, and new starters get the configured length", async () => {
+test("programme length is locked at 30 days; only the completion rule can change", async () => {
   const h = await start();
   try {
     let r = await h.call("GET", "/api/admin/beta/programme", null, h.admin);
     assert.equal(r.data.programme.programmeDays, 30);
-    r = await h.call("POST", "/api/admin/beta/programme", { programmeDays: 3, completionPercent: 500 }, h.admin);
+    r = await h.call("POST", "/api/admin/beta/programme", { programmeDays: 45 }, h.admin);
     assert.equal(r.status, 400);
-    assert.ok(r.data.fields.programmeDays && r.data.fields.completionPercent);
-    r = await h.call("POST", "/api/admin/beta/programme", { programmeDays: 45, completionPercent: 60 }, h.admin);
-    assert.equal(r.status, 200);
+    assert.ok(r.data.fields.programmeDays, "length can't be changed");
+    r = await h.call("POST", "/api/admin/beta/programme", { completionPercent: 500 }, h.admin);
+    assert.equal(r.status, 400);
+    assert.ok(r.data.fields.completionPercent);
+    r = await h.call("POST", "/api/admin/beta/programme", { completionPercent: 60 }, h.admin);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.programme.completionPercent, 60);
+    // An old saved length is ignored: everyone gets 30 days.
+    h.db._tables.beta_settings = [...(h.db._tables.beta_settings || []), { key: "programme_days", value: "60" }];
     const c = await h.creator();
     const me = await h.call("GET", "/api/beta/dashboard", null, c.auth);
-    assert.equal(me.data.dashboard.programme.betaDays, 45);
+    assert.equal(me.data.dashboard.programme.betaDays, 30);
     const row = h.db._tables.beta_applications.find((a) => a.id === c.id);
-    assert.equal(Date.parse(row.expires_at) - Date.parse(row.activated_at), 45 * DAY);
+    assert.equal(Date.parse(row.expires_at) - Date.parse(row.activated_at), 30 * DAY);
+    assert.equal((await h.call("GET", "/api/admin/beta/codes", null, h.admin)).status, 404, "no invitation codes any more");
   } finally { await h.close(); }
 });
 
-test("invitation codes: listed without the code itself, and can be cancelled", async () => {
+test("reminders: email off gives a ready-made message; only active creators", async () => {
   const h = await start();
   try {
-    const id = await h.apply();
-    const ok = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" }, h.admin);
-    let r = await h.call("GET", "/api/admin/beta/codes", null, h.admin);
-    assert.equal(r.data.codes.length, 1);
-    assert.equal(r.data.codes[0].state, "valid");
-    assert.equal(r.data.codes[0].hint, ok.data.inviteCode.slice(-4));
-    assert.ok(!JSON.stringify(r.data).includes(ok.data.inviteCode), "full code never listed");
-    assert.ok(!JSON.stringify(r.data).includes("hash"));
-    const cc = await h.call("POST", `/api/admin/beta/applications/${id}/invite/cancel`, {}, h.admin);
-    assert.equal(cc.status, 200, JSON.stringify(cc.data));
-    r = await h.call("GET", "/api/admin/beta/codes", null, h.admin);
-    assert.equal(r.data.codes[0].state, "none");
-    const reg = await h.call("POST", "/api/beta/register", { code: ok.data.inviteCode, password: "goodpassword" });
-    assert.ok(reg.status >= 400, "cancelled code no longer works");
+    const c = await h.creator({ fullName: "Quiet Creator" });
+    const r = await h.call("POST", `/api/admin/beta/applications/${c.id}/remind`, {}, h.admin);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.sent, false);
+    assert.equal(r.data.draft.to, h.db._tables.beta_applications.find((a) => a.id === c.id).email);
+    assert.match(r.data.draft.body, /30 days left|days left/);
+    const prof = await h.call("GET", `/api/admin/beta/creators/${c.id}`, null, h.admin);
+    assert.equal(prof.data.application.canRemind, true);
+    const pendingId = await h.apply();
+    assert.equal((await h.call("POST", `/api/admin/beta/applications/${pendingId}/remind`, {}, h.admin)).status, 409, "can't remind someone who hasn't joined");
+  } finally { await h.close(); }
+});
+
+test("end-of-beta question: opens in the last 3 days, validated, and shows up for the admin", async () => {
+  const h = await start();
+  try {
+    const a = await h.creator({ fullName: "Ada Creator" });
+    const b = await h.creator({ fullName: "Bayo Creator" });
+    let d = (await h.call("GET", "/api/beta/dashboard", null, a.auth)).data.dashboard;
+    assert.equal(d.survey.due, false);
+    assert.equal((await h.call("POST", "/api/beta/survey", { wouldPay: "yes" }, a.auth)).status, 409, "not open yet");
+    h.t.now += 27 * DAY + 60 * 1000; // 3 days left
+    d = (await h.call("GET", "/api/beta/dashboard", null, a.auth)).data.dashboard;
+    assert.equal(d.survey.due, true);
+    assert.ok(Array.isArray(d.options && d.options.surveyPrices) || Array.isArray((await h.call("GET", "/api/beta/options")).data.surveyPrices));
+    let r = await h.call("POST", "/api/beta/survey", { wouldPay: "perhaps" }, a.auth);
+    assert.equal(r.status, 400);
+    r = await h.call("POST", "/api/beta/survey", { wouldPay: "yes", price: "$5 to $10 a month", testimonial: "=cmd| saved me hours every week", testimonialOk: true }, a.auth);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.beta.survey.due, false);
+    r = await h.call("POST", "/api/beta/survey", { wouldPay: "maybe" }, b.auth);
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+
+    const ov = await h.call("GET", "/api/admin/beta/overview", null, h.admin);
+    assert.equal(ov.data.survey.answered, 2);
+    assert.equal(ov.data.survey.yes, 1);
+    assert.equal(ov.data.survey.maybe, 1);
+    assert.equal(ov.data.survey.quotes[0].shareable, true);
+    const prof = await h.call("GET", `/api/admin/beta/creators/${a.id}`, null, h.admin);
+    assert.equal(prof.data.application.survey_would_pay, "yes");
+    const csv = await (await h.raw("GET", "/api/admin/beta/reports/survey", null, h.admin)).text();
+    assert.match(csv, /Ada Creator/);
+    assert.match(csv, /'=cmd/, "formula is neutralised");
   } finally { await h.close(); }
 });
 
@@ -301,21 +340,22 @@ test("feedback management: filter by creator, internal notes stay private, recur
   } finally { await h.close(); }
 });
 
-test("reports: six CSV downloads built from the records, safe to open in spreadsheets", async () => {
+test("reports: seven CSV downloads built from the records, safe to open in spreadsheets", async () => {
   const h = await start();
   try {
     const a = await h.creator({ fullName: "Ada Creator" });
     await h.generate(a);
     assert.equal((await h.feedback(a, { description: "=HYPERLINK(\"http://evil\") click this please" })).status, 201);
     const list = await h.call("GET", "/api/admin/beta/reports", null, h.admin);
-    assert.deepEqual(list.data.reports.map((x) => x.id), ["participation", "daily-activity", "generations", "feedback", "niches", "completion"]);
+    assert.deepEqual(list.data.reports.map((x) => x.id), ["participation", "daily-activity", "generations", "feedback", "niches", "completion", "survey"]);
     for (const type of list.data.reports.map((x) => x.id)) {
       const res = await h.raw("GET", `/api/admin/beta/reports/${type}`, null, h.admin);
       assert.equal(res.status, 200, type);
       assert.match(res.headers.get("content-type"), /text\/csv/);
       assert.match(res.headers.get("content-disposition"), /attachment; filename="creatorpulse-beta-/);
       const csv = await res.text();
-      assert.ok(csv.split("\n").length >= 2, type + " has a header and rows");
+      assert.ok(csv.length > 0, type + " has a header");
+      if (type !== "survey") assert.ok(csv.split("\n").length >= 2, type + " has rows");
       if (type === "participation") assert.match(csv, /Ada Creator/);
       if (type === "generations") assert.match(csv, /Script/);
       if (type === "feedback") { assert.ok(!/(^|,)"?=HYPERLINK/m.test(csv), "formula is neutralised"); assert.match(csv, /'=HYPERLINK/); }
@@ -327,7 +367,7 @@ test("reports: six CSV downloads built from the records, safe to open in spreads
 test("database script matches the service: new statuses, columns, longer programmes, RLS kept", () => {
   const sql = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "docs", "sql", "beta_programme.sql"), "utf8");
   for (const s of ["completed", "expired", "revoked"]) assert.match(sql, new RegExp(`'${s}'`));
-  for (const c of ["programme_days", "extended_days", "completed_at", "revoked_at", "revoked_by", "revoke_reason", "internal_notes"]) assert.match(sql, new RegExp(`add column if not exists ${c}`));
+  for (const c of ["programme_days", "extended_days", "completed_at", "revoked_at", "revoked_by", "revoke_reason", "internal_notes", "last_reminder_at", "reminder_count", "survey_answered_at", "survey_would_pay", "survey_price", "survey_testimonial", "survey_testimonial_ok"]) assert.match(sql, new RegExp(`add column if not exists ${c}`));
   assert.match(sql, /day_number between 1 and 365/);
   assert.ok(!/\bdrop table\b/i.test(sql), "never drops tables");
   assert.ok(!/\bdelete from\b/i.test(sql), "never deletes data");

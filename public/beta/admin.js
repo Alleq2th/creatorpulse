@@ -1,6 +1,8 @@
 /* Admin review screen for beta applications. Every action is checked again on
-   the server (lib/adminAuth.js); this page only decides what to show. The
-   admin key is kept for this browser tab only (sessionStorage). */
+   the server (lib/adminAuth.js); this page only decides what to show.
+   Admins sign in with their normal CreatorPulse email and password (the
+   email must be listed in ADMIN_EMAILS). The admin key still works as a
+   backup and is kept for this browser tab only (sessionStorage). */
 (function () {
   "use strict";
   var B = window.CPBeta, esc = B.esc;
@@ -10,10 +12,9 @@
   var ACTION = { approved: "Approve", rejected: "Reject", pending: "Move back to pending" };
   var st = {
     auth: "checking", // checking | out | in
-    who: "", key: "", loginError: "",
+    who: "", key: "", loginError: "", loginMode: "email", loginEmail: "", loginPassword: "", loginBusy: false,
     filter: "", q: "", list: [], counts: {}, loading: false, listError: "",
     selected: null, detail: null, busy: "", notice: "", error: "",
-    issued: null, // { id, code } shown once after it's generated
     email: null, // { configured, provider, from } | { configured:false, problem }
     note: "",
     section: "overview", // overview | creators | apps | feedback | programme | community | reports
@@ -21,7 +22,8 @@
     fb: { list: [], counts: {}, filter: "", category: "", creator: "", creatorName: "", creatorOptions: {}, insights: null, notes: {}, noteSaving: "", loading: false, error: "", open: null, drafts: {}, saving: "", categories: [], statuses: [] },
     ov: { data: null, loading: false, error: "" },
     cr: { list: [], niches: [], q: "", niche: "", status: "", inactive: false, loading: false, error: "", selected: null, profile: null, profileLoading: false, profileError: "", extendDays: 7, revokeReason: "", note: "", allDays: false, allGens: false },
-    pg: { loaded: false, loading: false, error: "", settings: null, form: { programmeDays: "", completionPercent: "" }, fields: {}, saving: false, notice: "", formError: "", codes: [], people: [], issued: null, codeError: "", allUsed: false },
+    pg: { loaded: false, loading: false, error: "", settings: null, form: { completionPercent: "" }, fields: {}, saving: false, notice: "", formError: "", people: [] },
+    reminder: null, // { name, to, subject, body } when email is off and the admin sends it themselves
     rp: { busy: "", error: "", done: {} },
     cm: { loaded: false, loading: false, error: "", notice: "", form: { whatsappUrl: "", welcome: "", instructions: "" }, defaults: null, saving: false, fields: {} },
   };
@@ -50,6 +52,10 @@
     st.auth = "out";
     if (r.status === 503) st.loginError = r.data.error;
     else if (sessionStorage.getItem(KEY_STORE)) { sessionStorage.removeItem(KEY_STORE); st.loginError = "That admin key wasn't accepted."; }
+    else if (B.session()) {
+      var who = (B.session().user && B.session().user.email) || "This account";
+      st.loginError = who + " is signed in, but it isn't on the admin list. Add it to ADMIN_EMAILS in Vercel, or sign in with a different account.";
+    }
     render();
   }
 
@@ -129,23 +135,30 @@
 
   function mailOn() { return !!(st.email && st.email.configured); }
 
-  // One line saying what happened to this creator's invitation email.
+  // One line saying what happened to this creator's approval email.
   function mailStatus(a) {
     var s = a.invite_email_status;
     var first = esc(a.full_name.split(" ")[0]);
-    if (s === "sent") return '<div class="ad-mail ok" role="status"><span class="dot"></span><span>Invitation emailed to ' + esc(a.email) + (a.invite_email_sent_at ? " · " + esc(B.fmtDateTime(a.invite_email_sent_at)) : "") + (a.invite_email_attempts > 1 ? " · " + esc(a.invite_email_attempts) + " sends" : "") + "</span></div>";
-    if (s === "sending") return '<div class="ad-mail" role="status"><span class="dot"></span><span>Sending the invitation email…</span></div>';
+    if (s === "sent") return '<div class="ad-mail ok" role="status"><span class="dot"></span><span>Approval email sent to ' + esc(a.email) + (a.invite_email_sent_at ? " · " + esc(B.fmtDateTime(a.invite_email_sent_at)) : "") + (a.invite_email_attempts > 1 ? " · " + esc(a.invite_email_attempts) + " sends" : "") + "</span></div>";
+    if (s === "sending") return '<div class="ad-mail" role="status"><span class="dot"></span><span>Sending the approval email…</span></div>';
     if (s === "failed") return '<div class="ad-mail err" role="alert"><span class="dot"></span><span><b>Email to ' + first + " didn't send.</b> " + esc(a.invite_email_error || "") + "</span></div>";
-    if (s === "not_configured") return '<div class="ad-mail off"><span class="dot"></span><span>Not emailed: automatic email is off. Share the code with ' + first + " yourself.</span></div>";
+    if (s === "not_configured") return '<div class="ad-mail off"><span class="dot"></span><span>Not emailed: automatic email is off. Tell ' + first + " they're approved and can join with " + esc(a.email) + ".</span></div>";
     return '<div class="ad-mail off"><span class="dot"></span><span>Not emailed yet.</span></div>';
   }
 
   function viewLogin() {
+    var keyMode = st.loginMode === "key";
+    var form = keyMode
+      ? '<form id="f-login"><div class="bt-field"><label for="key">Admin key</label><input class="bt-input" id="key" name="key" type="password" autocomplete="current-password" value="' + esc(st.key) + '"></div>' +
+        '<button class="bt-btn bt-btn-primary" type="submit">Sign in with key</button></form>' +
+        '<div class="bt-foot"><button class="bt-link" type="button" data-act="login-email">Sign in with email instead</button></div>'
+      : '<form id="f-login-email" novalidate><div class="bt-field"><label for="lg-email">Email</label><input class="bt-input" id="lg-email" name="loginEmail" type="email" inputmode="email" autocomplete="username" autocapitalize="off" spellcheck="false" value="' + esc(st.loginEmail) + '"></div>' +
+        '<div class="bt-field"><label for="lg-pw">Password</label><input class="bt-input" id="lg-pw" name="loginPassword" type="password" autocomplete="current-password" value="' + esc(st.loginPassword) + '"></div>' +
+        '<button class="bt-btn bt-btn-primary" type="submit"' + (st.loginBusy ? " disabled" : "") + ">" + (st.loginBusy ? '<span class="bt-sp"></span> Signing in…' : "Sign in") + "</button></form>" +
+        '<div class="bt-foot"><button class="bt-link" type="button" data-act="login-key">Use the admin key instead</button></div>';
     return '<div class="bt-page"><div class="bt-shell" style="max-width:400px"><div class="bt-top"><a class="bt-brand" href="../"><img src="../logo-64.png" alt="">CreatorPulse</a></div>' +
-      '<div class="bt-card"><h2>Beta admin</h2><p class="bt-sub">Enter the admin key, or sign in to CreatorPulse with an admin account and reload this page.</p>' +
-      (st.loginError ? '<div class="bt-alert bt-alert-err" role="alert">' + esc(st.loginError) + "</div>" : "") +
-      '<form id="f-login"><div class="bt-field"><label for="key">Admin key</label><input class="bt-input" id="key" name="key" type="password" autocomplete="current-password" value="' + esc(st.key) + '"></div>' +
-      '<button class="bt-btn bt-btn-primary" type="submit">Sign in</button></form></div></div></div>';
+      '<div class="bt-card"><h2>Beta admin</h2><p class="bt-sub">' + (keyMode ? "Enter the admin key from your Vercel settings." : "Sign in with your normal CreatorPulse email and password.") + "</p>" +
+      (st.loginError ? '<div class="bt-alert bt-alert-err" role="alert">' + esc(st.loginError) + "</div>" : "") + form + "</div></div></div>";
   }
 
   function viewList() {
@@ -179,30 +192,21 @@
     var busy = !!st.busy;
     var actions = (a.allowedTransitions || []).map(function (s) {
       var cls = s === "approved" ? "bt-btn-accent" : s === "rejected" ? "bt-btn-danger" : "bt-btn-ghost";
-      return '<button class="bt-btn bt-btn-sm ' + cls + '" data-status="' + s + '"' + (busy ? " disabled" : "") + ">" + esc(ACTION[s]) + (s === "approved" ? (mailOn() ? " and email invitation" : " and create code") : "") + "</button>";
+      return '<button class="bt-btn bt-btn-sm ' + cls + '" data-status="' + s + '"' + (busy ? " disabled" : "") + ">" + esc(ACTION[s]) + (s === "approved" && mailOn() ? " and email them" : "") + "</button>";
     }).join("");
 
     var invite = "";
-    if (st.issued && st.issued.id === a.id) {
-      var link = location.origin + "/beta/register.html?code=" + encodeURIComponent(st.issued.code);
-      var mail = "mailto:" + encodeURIComponent(a.email) + "?subject=" + encodeURIComponent("Your CreatorPulse beta invitation") +
-        "&body=" + encodeURIComponent("Hi " + a.full_name.split(" ")[0] + ",\n\nYou're in! Here is your invitation code for the CreatorPulse 30-Day Creator Beta:\n\n" + st.issued.code + "\n\nCreate your account here: " + link + "\n\nYour 30 days start when you activate your beta, not before. The code works for " + 14 + " days.\n\nThe CreatorPulse team");
-      var emailed = a.invite_email_status === "sent";
-      invite = '<div class="ad-invite" role="status">' + mailStatus(a) +
-        (emailed ? "<b>Backup copy of the code</b> — only needed if " + esc(a.full_name.split(" ")[0]) + " can't find the email. It won't be shown again." : "<b>Invitation code</b> — copy it now; it won\'t be shown again.") +
-        '<span class="bt-code" id="issued-code">' + esc(st.issued.code) + "</span>" +
-        '<div class="ad-actions"><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy">Copy code</button><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy-link" data-link="' + esc(link) + '">Copy sign-up link</button>' +
-        (emailed ? "" : '<a class="bt-btn bt-btn-sm bt-btn-ghost" href="' + esc(mail) + '">Write the email myself</a>') +
-        (mailOn() && a.status === "approved" ? '<button class="bt-btn bt-btn-sm bt-btn-accent" data-act="resend"' + (busy ? " disabled" : "") + ">" + (emailed ? "Resend email" : "Try sending again") + "</button>" : "") +
-        "</div></div>";
-    } else if (a.status === "approved") {
-      var expired = a.invite_expires_at && new Date(a.invite_expires_at) < new Date();
-      invite = '<div class="ad-invite">' + mailStatus(a) + "<b>" + (a.invite_code_hint ? "Code ending …" + esc(a.invite_code_hint) : "No code issued") + "</b>" +
-        (a.invite_expires_at ? '<div style="font-size:12px;margin:4px 0 10px">' + (expired ? "Expired " : "Valid until ") + esc(B.fmtDate(a.invite_expires_at)) + "</div>" : "") +
+    if (a.status === "approved") {
+      var joinLink = location.origin + "/beta/register.html?email=" + encodeURIComponent(a.email);
+      var first = a.full_name.split(" ")[0];
+      var mail = "mailto:" + encodeURIComponent(a.email) + "?subject=" + encodeURIComponent("You're in: your CreatorPulse beta is ready") +
+        "&body=" + encodeURIComponent("Hi " + first + ",\n\nYour application for the CreatorPulse 30-Day Creator Beta has been approved.\n\nJoin here with this email address (" + a.email + ") and choose a password: " + joinLink + "\n\nYour 30 days start the moment you join.\n\nThe CreatorPulse team");
+      invite = '<div class="ad-invite">' + mailStatus(a) +
+        "<b>Waiting for " + esc(first) + " to join</b>" +
+        '<div style="font-size:13px;margin:4px 0 10px">They join with <b>' + esc(a.email) + "</b> and a password, or by signing in to CreatorPulse with that email. Their 30 days start then.</div>" +
         '<div class="ad-actions">' +
-        (mailOn() ? '<button class="bt-btn bt-btn-sm bt-btn-accent" data-act="resend"' + (busy || a.invite_email_status === "sending" ? " disabled" : "") + ">" + (st.busy === "invite" ? "Sending…" : "Resend invitation email") + "</button>" : "") +
-        '<button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="regen"' + (busy ? " disabled" : "") + ">" + (mailOn() ? "New code without emailing" : "Generate a new code") + "</button></div>" +
-        '<div class="bt-hint">' + (mailOn() ? "Resending sends a fresh code. " : "") + "The old code stops working straight away.</div></div>";
+        (mailOn() ? '<button class="bt-btn bt-btn-sm bt-btn-accent" data-act="resend"' + (busy || a.invite_email_status === "sending" ? " disabled" : "") + ">" + (st.busy === "email" ? "Sending…" : a.invite_email_status === "sent" ? "Send the email again" : "Try sending again") + "</button>" : '<a class="bt-btn bt-btn-sm bt-btn-accent" href="' + esc(mail) + '">Write the email myself</a>') +
+        '<button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy-link" data-link="' + esc(joinLink) + '">Copy join link</button></div></div>';
     }
 
     var beta = a.beta || {};
@@ -211,7 +215,7 @@
     if (a.activated_at) betaRows.push(["Activated", esc(B.fmtDateTime(a.activated_at))]);
     if (a.expires_at) betaRows.push(["Expires", esc(B.fmtDateTime(a.expires_at))]);
     if (a.status === "active") betaRows.push(["Days left", esc(beta.remainingDays) + (beta.betaStatus === "expired" ? " (ended)" : "")]);
-    if (a.status === "registered") betaRows.push(["Beta", "Not activated yet"]);
+    if (a.status === "registered") betaRows.push(["Beta", "Joined, not started yet (starts next time they sign in)"]);
     var act = st.activity[a.id];
     if (act && (a.status === "active" || a.status === "registered")) {
       if (act.started) betaRows.push(["Testing progress", esc(act.daysCompleted) + " of 30 days completed" + (act.currentDay ? " · on day " + esc(act.currentDay) : "")]);
@@ -360,15 +364,14 @@
   }
   async function loadProgramme() {
     st.pg.loading = true; st.pg.error = ""; render();
-    var res = await Promise.all([api("/api/admin/beta/programme"), api("/api/admin/beta/codes"), api("/api/admin/beta/creators")]);
+    var res = await Promise.all([api("/api/admin/beta/programme"), api("/api/admin/beta/creators")]);
     st.pg.loading = false;
     if (res.some(function (r) { return r.status === 401; })) { st.auth = "out"; render(); return; }
     var bad = res.find(function (r) { return !r.ok; });
     if (bad) { st.pg.error = bad.data.error || "Couldn't load the programme settings."; render(); return; }
     st.pg.settings = res[0].data.programme;
-    st.pg.form = { programmeDays: String(st.pg.settings.programmeDays), completionPercent: String(st.pg.settings.completionPercent) };
-    st.pg.codes = res[1].data.codes || [];
-    st.pg.people = res[2].data.creators || [];
+    st.pg.form = { completionPercent: String(st.pg.settings.completionPercent) };
+    st.pg.people = res[1].data.creators || [];
     st.pg.loaded = true; render();
   }
   async function loadInsights() {
@@ -399,10 +402,12 @@
       return '<div class="c" title="' + esc(t.date) + ": " + t.generations + ' generations"><span style="height:' + (t.generations ? Math.max(6, Math.round((t.generations / max) * 100)) : 0) + '%"></span><small>' + esc(t.date.slice(8)) + "</small></div>";
     }).join("") + "</div>";
     var attention = d.needsAttention.length ? d.needsAttention.map(function (p) {
-      return '<button class="ws-mini" data-creator="' + esc(p.applicationId) + '"><b>' + esc(p.name) + "</b><span>Day " + esc(p.currentDay || "–") + " · " + esc(p.daysCompleted) + " done · last active " + (p.lastActiveAt ? esc(B.fmtDateTime(p.lastActiveAt)) : "never") + "</span></button>";
+      return '<div class="ws-attn"><button class="ws-mini" data-creator="' + esc(p.applicationId) + '"><b>' + esc(p.name) + "</b><span>Day " + esc(p.currentDay || "–") + " · " + esc(p.daysCompleted) + " done · last active " + (p.lastActiveAt ? esc(B.fmtDateTime(p.lastActiveAt)) : "never") + "</span></button>" +
+        '<button class="bt-btn bt-btn-sm bt-btn-ghost" data-remind="' + esc(p.applicationId) + '" data-name="' + esc(p.name) + '"' + (st.busy ? " disabled" : "") + ">" + (st.busy === "remind:" + p.applicationId ? "Sending…" : "Send reminder") + "</button></div>";
     }).join("") : '<div class="bt-hint">Nobody is inactive right now. Creators show here after 3 days with no activity.</div>';
     var fbs = Object.keys(FB_STATUS).map(function (k) { return { label: FB_STATUS[k], n: d.feedbackByStatus[k] || 0 }; });
     return '<div class="ad-single">' +
+      reminderHtml() + (st.notice && st.section === "overview" ? '<div class="bt-alert bt-alert-ok" role="status">' + esc(st.notice) + "</div>" : "") + (st.error && st.section === "overview" ? '<div class="bt-alert bt-alert-err" role="alert">' + esc(st.error) + "</div>" : "") +
       '<div class="ws-h"><h2>Programme overview</h2><span class="bt-hint">Counted from the database just now · ' + esc(B.fmtDateTime(d.generatedAt)) + "</span></div>" +
       '<div class="ws-stats">' +
       statCard(s.totalApplications, "Total applications", { go: "apps:" }) +
@@ -421,7 +426,8 @@
       '<div class="ws-card"><h3>Niches (all applications)</h3>' + (d.niches.length ? bars(d.niches, "count", "name") : '<div class="bt-hint">No applications yet.</div>') + "</div>" +
       '<div class="ws-card"><h3>Feedback by status</h3>' + bars(fbs, "n", "label") + "</div>" +
       "</div>" +
-      '<div class="bt-hint" style="margin-top:12px">Programme length for new starters: ' + esc(d.programme.programmeDays) + " days · a programme counts as completed with " + esc(d.programme.completionPercent) + "% of days done.</div>" +
+      surveyCardHtml(d.survey) +
+      '<div class="bt-hint" style="margin-top:12px">Every programme is 30 days · it counts as completed with ' + esc(d.programme.completionPercent) + "% of days done.</div>" +
       "</div>";
   }
 
@@ -432,7 +438,7 @@
     var rows;
     if (c.error) rows = '<div class="ad-empty">' + esc(c.error) + ' <button class="bt-link" data-act="cr-reload">Try again</button></div>';
     else if (c.loading && !c.list.length) rows = '<div class="ad-empty">Loading creators…</div>';
-    else if (!c.list.length) rows = '<div class="ad-empty">' + (c.q || c.niche || c.status || c.inactive ? "No creators match." : "No beta testers yet. Creators appear here once they register with their invitation code.") + "</div>";
+    else if (!c.list.length) rows = '<div class="ad-empty">' + (c.q || c.niche || c.status || c.inactive ? "No creators match." : "No beta testers yet. Creators appear here once they join with their approved email.") + "</div>";
     else rows = c.list.map(function (p) {
       return '<button class="ad-row" data-creator="' + esc(p.applicationId) + '" aria-current="' + (c.selected === p.applicationId) + '"><span class="nm">' + esc(p.name) + (p.inactive ? ' <span class="ad-tag err">Inactive</span>' : "") + "</span>" + creatorBadge(p) +
         '<span class="meta">' + esc(p.niche || "") + " · " + (p.startDate ? "day " + esc(p.currentDay || "–") + " of " + esc(p.programmeDays) + " · " + esc(p.daysCompleted) + " days done" : "not started") + " · " + esc(p.generations) + " generations · " + (p.lastActiveAt ? "active " + esc(B.fmtDate(p.lastActiveAt)) : "no activity yet") + "</span>" +
@@ -454,6 +460,10 @@
     var p = P.creator, a = P.application;
     var busy = !!st.busy;
     var actions = "";
+    if (a.canRemind) {
+      actions += '<div class="ws-act"><label>Remind them to use the app</label><button class="bt-btn bt-btn-sm bt-btn-accent" data-remind="' + esc(p.applicationId) + '" data-name="' + esc(p.name) + '"' + (busy ? " disabled" : "") + ">" + (st.busy === "remind:" + p.applicationId ? "Sending…" : "Send reminder") + "</button>" +
+        '<div class="bt-hint">' + (mailOn() ? "Emails a short, friendly nudge with their days left. One per day." : "Email is off, so this opens a ready-made message you can send from your own email.") + (a.last_reminder_at ? " Last reminded " + esc(B.fmtDateTime(a.last_reminder_at)) + "." : "") + "</div></div>";
+    }
     if (a.canExtend) {
       actions += '<div class="ws-act"><label for="ext-days">Extend access by</label><div class="ws-inline"><select class="bt-select" id="ext-days" data-extdays>' +
         [1, 3, 7, 14, 30, 60].map(function (n) { return '<option value="' + n + '"' + (String(c.extendDays) === String(n) ? " selected" : "") + ">" + n + (n === 1 ? " day" : " days") + "</option>"; }).join("") +
@@ -497,9 +507,12 @@
         ["Favourite tools", fav(P.favourites.tools)],
         ["Templates", fav(P.favourites.templates)],
         ["Platforms", fav(P.favourites.platforms)],
+        a.survey_answered_at ? ["Would pay?", esc(PAY_LABEL[a.survey_would_pay] || a.survey_would_pay || "–") + (a.survey_price ? " · " + esc(a.survey_price) : "")] : null,
+        a.survey_testimonial ? ["In their words", "“" + esc(a.survey_testimonial) + "”" + (a.survey_testimonial_ok ? ' <span class="ad-tag">OK to share</span>' : ' <span class="ad-tag">Private</span>')] : null,
         p.completedAt ? ["Ended", esc(B.fmtDateTime(p.completedAt))] : null,
         p.revokedAt ? ["Revoked", esc(B.fmtDateTime(p.revokedAt))] : null,
       ]) +
+      reminderHtml() +
       (actions ? '<div class="bt-section">Access</div>' + actions : "") +
       '<div class="bt-section">Daily participation</div><div class="ws-days">' + cells + '</div><div class="bd-legendx"><span><i class="completed"></i>Completed</span><span><i class="today"></i>Today</span><span><i class="missed"></i>Missed</span><span><i class="upcoming"></i>Upcoming</span></div>' + dayRows +
       '<div class="bt-section">Content generation history</div>' + gens +
@@ -509,39 +522,21 @@
       "</div>";
   }
 
-  var CODE_STATE = { valid: "Valid", expired: "Expired", none: "Cancelled", used: "Used" };
   function viewProgramme() {
     var g = st.pg;
     if (g.loading && !g.loaded) return '<div class="ad-single"><div class="ad-empty">Loading…</div></div>';
     if (g.error && !g.loaded) return '<div class="ad-single"><div class="ad-empty">' + esc(g.error) + ' <button class="bt-link" data-act="pg-reload">Try again</button></div></div>';
-    var s = g.settings || {}, lim = s.limits || { programmeDays: [7, 90], completionPercent: [10, 100] };
-    var outstanding = g.codes.filter(function (x) { return x.state !== "used"; });
-    var used = g.codes.filter(function (x) { return x.state === "used"; });
-    var codeRows = function (list, showActions) {
-      if (!list.length) return '<div class="bt-hint">None.</div>';
-      return '<table class="ws-table"><thead><tr><th>Creator</th><th>Code</th><th>State</th><th>' + (showActions ? "Valid until" : "Used") + "</th>" + (showActions ? "<th></th>" : "") + "</tr></thead><tbody>" + list.map(function (x) {
-        return "<tr><td><b>" + esc(x.name) + '</b><br><span class="ad-who">' + esc(x.email) + "</span></td><td>" + (x.hint ? "…" + esc(x.hint) : "–") + '</td><td><span class="ws-code ' + esc(x.state) + '">' + esc(CODE_STATE[x.state]) + "</span></td><td>" + esc(fmtD(showActions ? x.expiresAt : x.usedAt)) + "</td>" +
-          (showActions ? '<td class="ws-tdact"><button class="bt-btn bt-btn-sm bt-btn-ghost" data-newcode="' + esc(x.applicationId) + '">New code</button>' + (x.state === "valid" || x.state === "expired" ? '<button class="bt-btn bt-btn-sm bt-btn-ghost" data-cancelcode="' + esc(x.applicationId) + '">Cancel</button>' : "") + "</td>" : "") + "</tr>";
-      }).join("") + "</tbody></table>";
-    };
+    var s = g.settings || {}, lim = s.limits || { completionPercent: [10, 100] };
     var dates = g.people.filter(function (p) { return p.startDate; });
     return '<div class="ad-single"><div class="ws-cols">' +
       '<form id="f-programme" class="ws-card"><h3>Programme settings</h3>' +
       (g.notice ? '<div class="bt-alert bt-alert-ok" role="status">' + esc(g.notice) + "</div>" : "") +
       (g.formError ? '<div class="bt-alert bt-alert-err" role="alert">' + esc(g.formError) + "</div>" : "") +
-      '<div class="bt-field' + (g.fields.programmeDays ? " has-err" : "") + '"><label for="pg-days">Programme length (days)</label><input class="bt-input" id="pg-days" name="programmeDays" type="number" inputmode="numeric" min="' + lim.programmeDays[0] + '" max="' + lim.programmeDays[1] + '" value="' + esc(g.form.programmeDays) + '">' +
-      (g.fields.programmeDays ? '<div class="bt-ferr">' + esc(g.fields.programmeDays) + "</div>" : '<div class="bt-hint">Applies to creators who start from now on. Use Extend on a creator to change someone already in the programme.</div>') + "</div>" +
+      '<div class="bt-kv" style="margin-bottom:14px"><span>Programme length</span><b>30 days (fixed)</b></div>' +
       '<div class="bt-field' + (g.fields.completionPercent ? " has-err" : "") + '"><label for="pg-pct">Days needed to count as completed (%)</label><input class="bt-input" id="pg-pct" name="completionPercent" type="number" inputmode="numeric" min="' + lim.completionPercent[0] + '" max="' + lim.completionPercent[1] + '" value="' + esc(g.form.completionPercent) + '">' +
       (g.fields.completionPercent ? '<div class="bt-ferr">' + esc(g.fields.completionPercent) + "</div>" : '<div class="bt-hint">When a programme ends, creators with at least this share of days done are marked Completed; the rest Expired.</div>') + "</div>" +
       '<button class="bt-btn bt-btn-accent" type="submit"' + (g.saving ? " disabled" : "") + ">" + (g.saving ? "Saving…" : "Save programme settings") + "</button>" +
       '<div class="bt-hint" style="margin-top:12px">The WhatsApp group link and welcome text are in <button class="bt-link" type="button" data-section="community">Community</button>.</div></form>' +
-      '<div class="ws-card"><h3>Invitation codes</h3>' +
-      (g.issued ? '<div class="ad-invite" role="status"><b>New code for ' + esc(g.issued.name) + "</b> — copy it now; it won't be shown again." + '<span class="bt-code">' + esc(g.issued.code) + '</span><div class="ad-actions"><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="pg-copy">Copy code</button></div></div>' : "") +
-      (g.codeError ? '<div class="bt-alert bt-alert-err" role="alert">' + esc(g.codeError) + "</div>" : "") +
-      '<div class="bt-hint" style="margin-bottom:8px">Codes are stored scrambled, so only the last four characters show. "New code" replaces the old one straight away. Approve applications in Applications to create codes.</div>' +
-      '<div class="ws-sub">Outstanding (' + outstanding.length + ")</div>" + codeRows(outstanding, true) +
-      '<div class="ws-sub">Used (' + used.length + ")</div>" + codeRows(used.slice(0, g.allUsed ? 2000 : 8), false) + (used.length > 8 && !g.allUsed ? '<button class="bt-link" data-act="pg-allused">Show all ' + used.length + "</button>" : "") +
-      "</div>" +
       '<div class="ws-card ws-wide"><h3>Programme dates</h3>' + (dates.length ? '<table class="ws-table"><thead><tr><th>Creator</th><th>Status</th><th>Start</th><th>End</th><th>Days left</th><th>Done</th></tr></thead><tbody>' + dates.map(function (p) {
         return '<tr><td><button class="bt-link" data-creator="' + esc(p.applicationId) + '">' + esc(p.name) + "</button></td><td>" + creatorBadge(p) + "</td><td>" + esc(fmtD(p.startDate)) + "</td><td>" + esc(fmtD(p.endDate)) + "</td><td>" + esc(p.daysRemaining) + "</td><td>" + esc(p.daysCompleted) + "/" + esc(p.programmeDays) + "</td></tr>";
       }).join("") + "</tbody></table>" : '<div class="bt-hint">Nobody has started yet.</div>') + "</div>" +
@@ -555,6 +550,7 @@
     ["feedback", "Feedback submissions", "All feedback with category, rating, status, your replies and internal notes."],
     ["niches", "Niche distribution", "Applications, testers, completions and generations per niche."],
     ["completion", "Programme completion", "Each tester's outcome: completed, expired, revoked or in progress."],
+    ["survey", "End-of-beta answers", "Who would pay, what price feels fair, and what they said (with whether it's OK to share)."],
   ];
   function viewReports() {
     var r = st.rp;
@@ -581,6 +577,24 @@
     st.rp.busy = ""; render();
   }
 
+  var PAY_LABEL = { yes: "Yes", maybe: "Maybe", no: "No" };
+  function surveyCardHtml(sv) {
+    if (!sv) return "";
+    var quotes = (sv.quotes || []).slice(0, 3).map(function (q) { return '<div class="ad-note"><small>' + esc(q.name) + (q.shareable ? " · OK to share" : "") + "</small><p>“" + esc(q.text) + "”</p></div>"; }).join("");
+    return '<div class="ws-card" style="margin-top:12px"><h3>Would they pay after 30 days?</h3>' +
+      (sv.answered ? '<div class="ws-stats" style="margin-bottom:8px">' + statCard(sv.yes, "Yes") + statCard(sv.maybe, "Maybe") + statCard(sv.no, "No") + "</div>" +
+        '<div class="bt-hint">' + sv.answered + " of " + sv.asked + " asked have answered. Creators see the question in their last 3 days and after the beta ends.</div>" + quotes
+        : '<div class="bt-hint">No answers yet. Creators see this question in their last 3 days of the beta and after it ends.</div>') + "</div>";
+  }
+  function reminderHtml() {
+    var r = st.reminder;
+    if (!r) return "";
+    var mail = "mailto:" + encodeURIComponent(r.to) + "?subject=" + encodeURIComponent(r.subject) + "&body=" + encodeURIComponent(r.body);
+    return '<div class="ad-invite" role="status"><b>Reminder for ' + esc(r.name) + " is ready</b>" +
+      '<div style="font-size:13px;margin:4px 0 10px">Automatic email is off, so send it from your own email app.</div>' +
+      '<div class="ad-actions"><a class="bt-btn bt-btn-sm bt-btn-accent" href="' + esc(mail) + '">Open in my email app</a><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="copy-reminder">Copy message</button><button class="bt-btn bt-btn-sm bt-btn-ghost" data-act="close-reminder">Close</button></div></div>';
+  }
+
   function loadSection() {
     if (st.section === "overview") loadOverview();
     else if (st.section === "creators") { loadCreators(); if (st.cr.selected) loadProfile(st.cr.selected); }
@@ -598,15 +612,21 @@
 
   function render() {
     if (st.auth === "checking") { root.innerHTML = '<div class="bt-page"><div class="ad-empty">Checking access…</div></div>'; return; }
-    if (st.auth === "out") { root.innerHTML = viewLogin(); var k = document.getElementById("key"); if (k) k.focus(); return; }
+    if (st.auth === "out") {
+      var focused = document.activeElement && document.activeElement.id;
+      root.innerHTML = viewLogin();
+      var k = document.getElementById(focused === "lg-pw" ? "lg-pw" : st.loginMode === "key" ? "key" : (st.loginEmail ? "lg-pw" : "lg-email"));
+      if (k) k.focus();
+      return;
+    }
     var active = document.activeElement;
     var keepSearch = active && active.name === "q";
     var keepNote = active && active.name === "note";
-    var keepName = active && active.name && /^(crq|crnote)$/.test(active.name) ? active.name : (active && active.id && /^(rv-reason|pg-days|pg-pct)$/.test(active.id) ? "#" + active.id : (active && active.getAttribute && active.getAttribute("data-fbnote") ? "fbnote:" + active.getAttribute("data-fbnote") : null));
+    var keepName = active && active.name && /^(crq|crnote)$/.test(active.name) ? active.name : (active && active.id && /^(rv-reason|pg-pct)$/.test(active.id) ? "#" + active.id : (active && active.getAttribute && active.getAttribute("data-fbnote") ? "fbnote:" + active.getAttribute("data-fbnote") : null));
     var keepSel = active && active.id && /^cm-/.test(active.id) ? active.id : (active && active.getAttribute && active.getAttribute("data-fbresp") ? "fbresp:" + active.getAttribute("data-fbresp") : null);
     root.innerHTML = '<div class="ad-page"><div class="ad-bar"><a class="bt-brand" href="../"><img src="../logo-64.png" alt="">CreatorPulse</a><b style="font-size:13px">Beta admin</b><span class="sp"></span>' +
       '<span class="ad-who">' + esc(st.who) + '</span><button class="bt-link" data-act="reload">Refresh</button><button class="bt-link" data-act="logout">Sign out</button></div>' +
-      (st.email && !st.email.configured ? '<div class="ad-banner" role="status"><b>Automatic invitation emails are off.</b> Approving still creates a code for you to share by hand. To turn emails on, add EMAIL_PROVIDER, EMAIL_API_KEY and EMAIL_FROM in your Vercel project\'s Environment Variables.' + (st.email.problem ? " (" + esc(st.email.problem) + ")" : "") + "</div>" : "") +
+      (st.email && !st.email.configured ? '<div class="ad-banner" role="status"><b>Automatic emails are off.</b> Approving still works: tell the creator yourself that they can join with their email. To turn emails on, add EMAIL_PROVIDER, EMAIL_API_KEY and EMAIL_FROM in your Vercel project\'s Environment Variables.' + (st.email.problem ? " (" + esc(st.email.problem) + ")" : "") + "</div>" : "") +
       sectionTabs() +
       (st.section === "overview" ? viewOverview() : st.section === "creators" ? viewCreators() : st.section === "programme" ? viewProgramme() : st.section === "reports" ? viewReports() :
        st.section === "feedback" ? viewFeedback() : st.section === "community" ? viewCommunity() : '<div class="ad-wrap"><div>' + viewList() + "</div>" + viewDetail() + "</div>") + "</div>";
@@ -627,6 +647,8 @@
   var searchTimer = null;
   root.addEventListener("input", function (e) {
     if (e.target.name === "key") st.key = e.target.value;
+    if (e.target.name === "loginEmail") st.loginEmail = e.target.value;
+    if (e.target.name === "loginPassword") st.loginPassword = e.target.value;
     if (e.target.name === "note") st.note = e.target.value;
     if (e.target.id === "cm-wa" || e.target.id === "cm-welcome" || e.target.id === "cm-ins") { st.cm.form[e.target.name] = e.target.value; st.cm.notice = ""; if (st.cm.fields[e.target.name]) { delete st.cm.fields[e.target.name]; } return; }
     var fr = e.target.getAttribute && e.target.getAttribute("data-fbresp");
@@ -635,7 +657,7 @@
     if (e.target.name === "crq") { st.cr.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(loadCreators, 250); }
     if (e.target.name === "crnote") st.cr.note = e.target.value;
     if (e.target.hasAttribute && e.target.hasAttribute("data-rvreason")) st.cr.revokeReason = e.target.value;
-    if (e.target.id === "pg-days" || e.target.id === "pg-pct") { st.pg.form[e.target.name] = e.target.value; st.pg.notice = ""; delete st.pg.fields[e.target.name]; }
+    if (e.target.id === "pg-pct") { st.pg.form[e.target.name] = e.target.value; st.pg.notice = ""; delete st.pg.fields[e.target.name]; }
     var fn = e.target.getAttribute && e.target.getAttribute("data-fbnote");
     if (fn) { st.fb.notes[fn] = e.target.value; var nb = root.querySelector('[data-fbnotesave="' + fn + '"]'); if (nb) nb.disabled = !e.target.value.trim(); }
   });
@@ -667,7 +689,6 @@
     if (e.target.closest('[data-act="pg-reload"]')) { loadProgramme(); return; }
     if (e.target.closest('[data-act="all-days"]')) { st.cr.allDays = true; render(); return; }
     if (e.target.closest('[data-act="all-gens"]')) { st.cr.allGens = true; render(); return; }
-    if (e.target.closest('[data-act="pg-allused"]')) { st.pg.allUsed = true; render(); return; }
     if (e.target.closest('[data-act="creator-feedback"]')) {
       var P = st.cr.profile; if (!P) return;
       st.fb.creator = P.creator.applicationId; st.fb.creatorOptions[P.creator.applicationId] = P.creator.name; st.fb.filter = ""; st.fb.category = "";
@@ -697,27 +718,21 @@
       st.notice = "Access restored.";
       loadProfile(P3.creator.applicationId); loadCreators(); return;
     }
-    if ((t = e.target.closest("[data-cancelcode]"))) {
-      var cid = t.getAttribute("data-cancelcode");
-      if (!confirm("Cancel this invitation code? It stops working straight away. You can issue a new one later.")) return;
-      st.pg.codeError = ""; st.pg.issued = null;
-      var cc = await api("/api/admin/beta/applications/" + cid + "/invite/cancel", { method: "POST", body: {} });
-      if (cc.status === 401) { st.auth = "out"; render(); return; }
-      if (!cc.ok) { st.pg.codeError = cc.data.error || "Couldn't cancel the code."; render(); return; }
-      loadProgramme(); return;
+    if ((t = e.target.closest("[data-remind]"))) {
+      var mid = t.getAttribute("data-remind"), mname = t.getAttribute("data-name") || "this creator";
+      if (mailOn() && !confirm("Email " + mname + " a short reminder to use CreatorPulse today?")) return;
+      st.reminder = null;
+      var mr = await act("/api/admin/beta/applications/" + mid + "/remind", {}, "remind:" + mid);
+      if (!mr) return;
+      if (mr.sent) st.notice = "Reminder sent to " + mname + ".";
+      else if (mr.draft) st.reminder = { name: mname, to: mr.draft.to, subject: mr.draft.subject, body: mr.draft.body };
+      if (st.section === "creators" && st.cr.selected === mid) loadProfile(mid); else render();
+      return;
     }
-    if ((t = e.target.closest("[data-newcode]"))) {
-      var nid = t.getAttribute("data-newcode");
-      var who = st.pg.codes.find(function (x) { return x.applicationId === nid; });
-      if (!confirm("Create a new code for " + (who ? who.name : "this creator") + "? Any current code stops working. It won't be emailed.")) return;
-      st.pg.codeError = "";
-      var nc = await api("/api/admin/beta/applications/" + nid + "/invite", { method: "POST", body: { send: false } });
-      if (nc.status === 401) { st.auth = "out"; render(); return; }
-      if (!nc.ok) { st.pg.codeError = nc.data.error || "Couldn't create a code."; render(); return; }
-      st.pg.issued = { name: who ? who.name : "", code: nc.data.inviteCode };
-      loadProgramme(); return;
-    }
-    if (e.target.closest('[data-act="pg-copy"]')) { if (st.pg.issued) copy(st.pg.issued.code, "Code copied."); return; }
+    if (e.target.closest('[data-act="copy-reminder"]')) { if (st.reminder) copy(st.reminder.body, "Message copied. Paste it into an email to " + st.reminder.to + "."); return; }
+    if (e.target.closest('[data-act="close-reminder"]')) { st.reminder = null; render(); return; }
+    if (e.target.closest('[data-act="login-key"]')) { st.loginMode = "key"; st.loginError = ""; render(); return; }
+    if (e.target.closest('[data-act="login-email"]')) { st.loginMode = "email"; st.loginError = ""; render(); return; }
     if ((t = e.target.closest("[data-report]"))) { downloadReport(t.getAttribute("data-report")); return; }
     if ((t = e.target.closest("[data-fbnotesave]"))) {
       var nf = t.getAttribute("data-fbnotesave"), txt = (st.fb.notes[nf] || "").trim();
@@ -765,52 +780,38 @@
     if ((t = e.target.closest(".ad-row"))) {
       var id = t.getAttribute("data-id");
       st.selected = id; st.error = ""; st.notice = ""; st.note = "";
-      if (!st.issued || st.issued.id !== id) st.issued = null;
       st.detail = st.list.find(function (a) { return a.id === id; }) || null;
       if (st.detail && (st.detail.status === "active" || st.detail.status === "registered")) loadActivity(id);
       render(); return;
     }
     if ((t = e.target.closest("[data-status]"))) {
       var next = t.getAttribute("data-status");
-      if (next === "rejected" && st.detail.status === "approved" && !confirm("Reject this approved creator? Their invitation code will stop working.")) return;
+      if (next === "rejected" && st.detail.status === "approved" && !confirm("Reject this approved creator? They won't be able to join.")) return;
       var d = await act("/api/admin/beta/applications/" + st.detail.id + "/status", { status: next }, "status");
       if (!d) return;
       replaceInList(d.application);
-      st.issued = d.inviteCode ? { id: d.application.id, code: d.inviteCode } : null;
       st.notice = next === "approved" ? approvedNotice(d) : next === "rejected" ? "Application rejected." : "Moved back to pending.";
-      if (next === "approved" && d.email && d.email.status === "failed") { st.error = "Approved, but the invitation email didn't send. Try again, or share the code below yourself."; st.notice = ""; }
+      if (next === "approved" && d.email && d.email.status === "failed") { st.error = "Approved, but the email didn't send. Try again, or tell them yourself that they can join with their email."; st.notice = ""; }
       loadList(); return;
     }
     if ((t = e.target.closest('[data-act="resend"]'))) {
-      if (!confirm("Email " + st.detail.full_name.split(" ")[0] + " a new invitation? It contains a fresh code, and the previous code stops working.")) return;
-      var rs = await act("/api/admin/beta/applications/" + st.detail.id + "/invite", { send: true }, "invite");
+      if (!confirm("Email " + st.detail.full_name.split(" ")[0] + " again to say they're approved and can join?")) return;
+      var rs = await act("/api/admin/beta/applications/" + st.detail.id + "/email", {}, "email");
       if (!rs) return;
       replaceInList(rs.application);
-      st.issued = { id: rs.application.id, code: rs.inviteCode };
-      if (rs.email && rs.email.status === "sent") st.notice = "Invitation emailed again with a new code.";
-      else st.error = "The email didn't send. " + ((rs.email && rs.email.error) || "") + " The new code is below if you want to share it yourself.";
+      if (rs.email && rs.email.status === "sent") st.notice = "Email sent again.";
+      else st.error = "The email didn't send. " + ((rs.email && rs.email.error) || "");
       render(); return;
     }
-    if ((t = e.target.closest('[data-act="regen"]'))) {
-      if (!confirm("Generate a new code without emailing it? The current one will stop working.")) return;
-      var r = await act("/api/admin/beta/applications/" + st.detail.id + "/invite", { send: false }, "invite");
-      if (!r) return;
-      replaceInList(r.application);
-      st.issued = { id: r.application.id, code: r.inviteCode };
-      st.notice = "New code generated.";
-      render(); return;
-    }
-    if ((t = e.target.closest('[data-act="copy"]'))) { copy(st.issued && st.issued.code, "Code copied."); return; }
-    if ((t = e.target.closest('[data-act="copy-link"]'))) { copy(t.getAttribute("data-link"), "Sign-up link copied."); return; }
+    if ((t = e.target.closest('[data-act="copy-link"]'))) { copy(t.getAttribute("data-link"), "Join link copied."); return; }
     if (e.target.closest('[data-act="reload"]')) { if (st.section === "apps") loadList(); else if (st.section === "community") loadSettings(); else loadSection(); return; }
-    if (e.target.closest('[data-act="logout"]')) { sessionStorage.removeItem(KEY_STORE); st.auth = "out"; st.list = []; st.detail = null; st.selected = null; st.issued = null; render(); return; }
+    if (e.target.closest('[data-act="logout"]')) { sessionStorage.removeItem(KEY_STORE); try { localStorage.removeItem("cp_v2"); } catch (e2) {} st.auth = "out"; st.loginError = ""; st.list = []; st.detail = null; st.selected = null; render(); return; }
   });
 
   function approvedNotice(d) {
     var s = d.email && d.email.status;
-    if (s === "sent") return "Approved. The invitation email is on its way.";
-    if (s === "not_configured") return "Approved. Automatic email is off, so send the code below yourself.";
-    return "Approved. Send the invitation code below.";
+    if (s === "sent") return "Approved. We've emailed them to say they can join.";
+    return "Approved. Automatic email is off, so tell them they can join with " + d.application.email + ".";
   }
 
   function copy(text, msg) {
@@ -822,6 +823,17 @@
 
   root.addEventListener("submit", async function (e) {
     e.preventDefault();
+    if (e.target.id === "f-login-email") {
+      if (!st.loginEmail.trim() || !st.loginPassword) { st.loginError = "Enter your email and password."; render(); return; }
+      st.loginBusy = true; st.loginError = ""; render();
+      var lr = await B.call("/api/auth/login", { method: "POST", body: { email: st.loginEmail.trim(), password: st.loginPassword } });
+      st.loginBusy = false;
+      if (!lr.ok || !lr.data.token) { st.loginError = lr.data.error || "That email and password didn't work."; render(); return; }
+      B.saveSession(lr.data.token, lr.data.refreshToken, lr.data.user);
+      sessionStorage.removeItem(KEY_STORE);
+      st.loginPassword = ""; st.auth = "checking"; render();
+      checkSession(); return;
+    }
     if (e.target.id === "f-login") {
       if (!st.key.trim()) { st.loginError = "Enter the admin key."; render(); return; }
       sessionStorage.setItem(KEY_STORE, st.key.trim());
@@ -851,13 +863,13 @@
     }
     if (e.target.id === "f-programme") {
       st.pg.saving = true; st.pg.formError = ""; st.pg.notice = ""; st.pg.fields = {}; render();
-      var pr = await api("/api/admin/beta/programme", { method: "POST", body: { programmeDays: Number(st.pg.form.programmeDays), completionPercent: Number(st.pg.form.completionPercent) } });
+      var pr = await api("/api/admin/beta/programme", { method: "POST", body: { completionPercent: Number(st.pg.form.completionPercent) } });
       st.pg.saving = false;
       if (pr.status === 401) { st.auth = "out"; render(); return; }
       if (!pr.ok) { st.pg.formError = pr.data.error || "Couldn't save."; st.pg.fields = pr.data.fields || {}; render(); return; }
       st.pg.settings = pr.data.programme;
-      st.pg.form = { programmeDays: String(pr.data.programme.programmeDays), completionPercent: String(pr.data.programme.completionPercent) };
-      st.pg.notice = "Saved. New starters get " + pr.data.programme.programmeDays + " days."; render(); return;
+      st.pg.form = { completionPercent: String(pr.data.programme.completionPercent) };
+      st.pg.notice = "Saved."; render(); return;
     }
     if (e.target.id === "f-note") {
       if (!st.note.trim()) return;

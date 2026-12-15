@@ -1,6 +1,6 @@
-// Automatic beta invitation emails: sent on approval, delivery status
-// recorded, resend with a fresh code, and approvals that still work when email
-// is off or the provider fails. Providers are stubbed at the fetch level, so
+// Automatic beta emails: the "you're approved, join with your email" message
+// sent on approval (delivery status recorded, resend), reminder emails, and
+// approvals that still work when email is off or the provider fails. Providers are stubbed at the fetch level, so
 // the real request each provider would receive is checked too.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -9,7 +9,7 @@ const path = require("node:path");
 const express = require("express");
 const { createFakeSupabase } = require("./helpers/fakeSupabase");
 const createBetaRouter = require("../routes/beta");
-const { createMailer, mailerStatus, buildInviteEmail, parseFrom } = require("../lib/inviteMailer");
+const { createMailer, mailerStatus, buildApprovalEmail, buildReminderEmail, parseFrom } = require("../lib/inviteMailer");
 
 const ADMIN_KEY = "test-admin-key-0123456789";
 const API_KEY = "re_secret_key_that_must_never_leak";
@@ -37,7 +37,7 @@ async function startApp({ env = MAIL_ENV, provider = fakeProvider() } = {}) {
   const fullEnv = { ADMIN_KEY, ...env };
   const app = express();
   app.use(express.json());
-  app.use("/api", createBetaRouter({ getDb: () => db, getAuthDb: () => db, env: fullEnv, mailer: createMailer({ env: fullEnv, fetchImpl: provider.fetch }), applyLimit: 1000, codeLimit: 1000 }));
+  app.use("/api", createBetaRouter({ getDb: () => db, getAuthDb: () => db, env: fullEnv, mailer: createMailer({ env: fullEnv, fetchImpl: provider.fetch }), applyLimit: 1000, joinLimit: 1000 }));
   const server = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
   const base = `http://127.0.0.1:${server.address().port}`;
   async function call(method, p, body) {
@@ -53,41 +53,39 @@ async function startApp({ env = MAIL_ENV, provider = fakeProvider() } = {}) {
   return { db, call, provider, applyAndGetId, close: () => new Promise((r) => server.close(r)) };
 }
 
-test("approving emails the invitation automatically and records it as sent", async () => {
+test("approving emails the creator automatically and records it as sent", async () => {
   const h = await startApp();
   try {
     const id = await h.applyAndGetId();
     const r = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" });
     assert.equal(r.status, 200, JSON.stringify(r.data));
     assert.equal(r.data.email.status, "sent");
+    assert.equal(r.data.inviteCode, undefined, "no invitation code");
     assert.equal(h.provider.sent.length, 1, "exactly one email");
     const sent = h.provider.sent[0];
     assert.equal(sent.url, "https://api.resend.com/emails");
     assert.equal(sent.headers.Authorization, `Bearer ${API_KEY}`);
     assert.deepEqual(sent.body.to, ["ada@example.com"]);
-    assert.equal(sent.body.from, "CreatorPulse <beta@creatorpulse.app>");
-    assert.ok(sent.body.text.includes(r.data.inviteCode), "the code is in the email");
-    assert.ok(sent.body.html.includes(`https://creatorpulse.onrender.com/beta/register?code=${r.data.inviteCode}`), "the sign-up link carries the code");
+    assert.ok(sent.body.text.includes("ada@example.com"), "tells them which email to join with");
+    assert.match(sent.body.text, /30 days start the moment you join/);
+    assert.doesNotMatch(sent.body.text, /code/i, "no code in the email");
+    assert.ok(sent.body.html.includes("https://creatorpulse.onrender.com/beta/register.html?email=ada%40example.com"), "the join link fills in their email");
 
     const row = h.db._tables.beta_applications[0];
     assert.equal(row.invite_email_status, "sent");
     assert.equal(row.invite_email_attempts, 1);
     assert.equal(row.invite_email_provider, "resend");
     assert.equal(row.invite_email_message_id, "msg_1");
-    assert.ok(row.invite_email_sent_at);
-    assert.ok(!JSON.stringify(row).includes(r.data.inviteCode), "the plain code is never stored");
 
-    // The emailed code works for registration.
-    const v = await h.call("POST", "/api/beta/invite/validate", { code: r.data.inviteCode });
-    assert.equal(v.status, 200);
-
-    // Status is visible in the admin list, message id is not needed there.
+    // The creator joins with that email.
+    const j = await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "correct horse" });
+    assert.equal(j.status, 201, JSON.stringify(j.data));
     const list = await h.call("GET", "/api/admin/beta/applications");
-    assert.equal(list.data.applications[0].invite_email_status, "sent");
+    assert.equal(list.data.applications[0].status, "active");
   } finally { await h.close(); }
 });
 
-test("a provider failure keeps the approval, records why, and the admin can resend", async () => {
+test("a provider failure keeps the approval, records why, and the admin can send again", async () => {
   const provider = fakeProvider();
   provider.reply = () => ({ status: 403, body: { name: "validation_error", message: "The creatorpulse.app domain is not verified." } });
   const h = await startApp({ provider });
@@ -100,21 +98,14 @@ test("a provider failure keeps the approval, records why, and the admin can rese
     assert.match(r.data.email.error, /403/);
     assert.match(r.data.email.error, /not verified/);
     assert.ok(!r.data.email.error.includes(API_KEY), "the API key never appears in errors");
-    assert.ok(r.data.inviteCode, "the admin still gets the code to share by hand");
-    const firstCode = r.data.inviteCode;
 
-    // Fix the provider, then resend: a fresh code goes out, the old one dies.
     provider.reply = () => ({ status: 200, body: { id: "msg_ok" } });
-    const again = await h.call("POST", `/api/admin/beta/applications/${id}/invite`, { send: true });
+    const again = await h.call("POST", `/api/admin/beta/applications/${id}/email`, {});
     assert.equal(again.status, 200, JSON.stringify(again.data));
     assert.equal(again.data.email.status, "sent");
-    assert.notEqual(again.data.inviteCode, firstCode);
-    assert.ok(provider.sent[1].body.text.includes(again.data.inviteCode));
     const row = h.db._tables.beta_applications[0];
     assert.equal(row.invite_email_attempts, 2);
     assert.equal(row.invite_email_error, null);
-    assert.equal((await h.call("POST", "/api/beta/invite/validate", { code: firstCode })).status, 404, "old code no longer works");
-    assert.equal((await h.call("POST", "/api/beta/invite/validate", { code: again.data.inviteCode })).status, 200);
   } finally { await h.close(); }
 });
 
@@ -142,26 +133,44 @@ test("with email not configured, approval works and says so", async () => {
     const r = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" });
     assert.equal(r.status, 200);
     assert.equal(r.data.email.status, "not_configured");
-    assert.ok(r.data.inviteCode);
     assert.equal(provider.sent.length, 0, "nothing is sent");
+    assert.equal((await h.call("POST", `/api/admin/beta/applications/${id}/email`, {})).status, 409, "can't resend with email off");
   } finally { await h.close(); }
 });
 
-test("a new code without emailing, and rejecting clears the delivery status", async () => {
+test("rejecting clears the delivery status; only approved creators can be emailed again", async () => {
   const h = await startApp();
   try {
     const id = await h.applyAndGetId();
     await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" });
-    const quiet = await h.call("POST", `/api/admin/beta/applications/${id}/invite`, { send: false });
-    assert.equal(quiet.status, 200);
-    assert.equal(h.provider.sent.length, 1, "send:false sends nothing");
-    assert.equal(quiet.data.email.status, null, "the earlier 'sent' no longer describes the current code");
     const rej = await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "rejected" });
     assert.equal(rej.data.application.invite_email_status, null);
     assert.equal(rej.data.application.invite_email_attempts, 0);
-    // Resend is only for approved applications.
-    const no = await h.call("POST", `/api/admin/beta/applications/${id}/invite`, { send: true });
-    assert.equal(no.status, 409);
+    assert.equal((await h.call("POST", `/api/admin/beta/applications/${id}/email`, {})).status, 409);
+  } finally { await h.close(); }
+});
+
+test("reminder emails: sent to active creators, at most one a day, recorded in notes", async () => {
+  const h = await startApp();
+  try {
+    const id = await h.applyAndGetId();
+    await h.call("POST", `/api/admin/beta/applications/${id}/status`, { status: "approved" });
+    assert.equal((await h.call("POST", `/api/admin/beta/applications/${id}/remind`, {})).status, 409, "not joined yet");
+    await h.call("POST", "/api/beta/join", { email: "ada@example.com", password: "correct horse" });
+    const r = await h.call("POST", `/api/admin/beta/applications/${id}/remind`, {});
+    assert.equal(r.status, 200, JSON.stringify(r.data));
+    assert.equal(r.data.sent, true);
+    const mail = h.provider.sent[h.provider.sent.length - 1];
+    assert.deepEqual(mail.body.to, ["ada@example.com"]);
+    assert.match(mail.body.subject, /miss you/i);
+    assert.match(mail.body.text, /30 days left/);
+    const row = h.db._tables.beta_applications[0];
+    assert.equal(row.reminder_count, 1);
+    assert.ok(row.last_reminder_at);
+    assert.ok(row.notes.some((n) => /reminder/i.test(n.text)));
+    const twice = await h.call("POST", `/api/admin/beta/applications/${id}/remind`, {});
+    assert.equal(twice.status, 409);
+    assert.equal(twice.data.code, "TOO_SOON");
   } finally { await h.close(); }
 });
 
@@ -190,21 +199,26 @@ test("unit: configuration checks and the email content", () => {
   assert.equal(mailerStatus({ EMAIL_PROVIDER: " Resend ", EMAIL_API_KEY: "k", EMAIL_FROM: '"beta@x.com"' }).configured, true, "tolerates spaces, case and quotes");
   assert.deepEqual(parseFrom("CreatorPulse <beta@x.com>"), { raw: "CreatorPulse <beta@x.com>", name: "CreatorPulse", email: "beta@x.com" });
 
-  const e = buildInviteEmail({ fullName: "<b>Ada</b> Lovelace", code: "CPB-AAAA-BBBB-CCCC", link: "https://x.com/beta/register?code=CPB-AAAA-BBBB-CCCC", expiresAt: "2026-12-28T12:00:00Z" });
+  const e = buildApprovalEmail({ fullName: "<b>Ada</b> Lovelace", email: "ada@example.com", link: "https://x.com/beta/register.html?email=ada%40example.com" });
   assert.ok(!e.html.includes("<b>Ada</b>"), "names are escaped in the HTML");
-  assert.ok(e.text.includes("CPB-AAAA-BBBB-CCCC") && e.html.includes("CPB-AAAA-BBBB-CCCC"));
-  assert.match(e.text, /start when you activate/);
-  assert.match(e.text, /28 December 2026/);
+  assert.ok(e.text.includes("ada@example.com") && e.html.includes("ada@example.com"));
+  assert.match(e.text, /start the moment you join/);
+  assert.doesNotMatch(e.text, /code/i);
+  const m = buildReminderEmail({ fullName: "Ada <i>L</i>", link: "https://x.com/", daysLeft: 1 });
+  assert.match(m.text, /1 day left/);
+  assert.ok(!m.html.includes("<i>L</i>"));
 });
 
-test("wiring: health, admin page, migration and Render settings know about email", () => {
+test("wiring: health, admin page, migration and settings know about email", () => {
   const read = (p) => fs.readFileSync(path.join(__dirname, "..", p), "utf8");
   assert.match(read("server.js"), /inviteEmail:/);
   const admin = read("public/beta/admin.js");
   assert.match(admin, /data-act="resend"/);
-  assert.match(admin, /Automatic invitation emails are off/);
+  assert.match(admin, /data-remind=/);
+  assert.match(admin, /Automatic emails are off/);
+  assert.match(admin, /Vercel/);
   const sql = read("docs/sql/beta_programme.sql");
-  for (const c of ["invite_email_status", "invite_email_sent_at", "invite_email_attempts", "invite_email_error"]) assert.ok(sql.includes(`add column if not exists ${c}`), c);
-  const render = read("render.yaml");
-  for (const k of ["EMAIL_PROVIDER", "EMAIL_API_KEY", "EMAIL_FROM"]) assert.ok(render.includes(`key: ${k}`), k);
+  for (const c of ["invite_email_status", "invite_email_sent_at", "invite_email_attempts", "invite_email_error", "last_reminder_at"]) assert.ok(sql.includes(`add column if not exists ${c}`), c);
+  const envDoc = read(".env.example");
+  for (const k of ["EMAIL_PROVIDER", "EMAIL_API_KEY", "EMAIL_FROM"]) assert.ok(envDoc.includes(k), k);
 });
