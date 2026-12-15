@@ -191,3 +191,55 @@ revoke all on public.beta_settings        from anon, authenticated;
 insert into storage.buckets (id, name, public, file_size_limit)
 values ('beta-feedback', 'beta-feedback', false, 4194304)
 on conflict (id) do nothing;
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Admin workspace (services/betaAdmin.js). Added with Task 03.
+-- ═══════════════════════════════════════════════════════════════════════════
+
+
+alter table public.beta_applications
+  add column if not exists programme_days integer,
+  add column if not exists extended_days  integer not null default 0,
+  add column if not exists completed_at   timestamptz,
+  add column if not exists revoked_at     timestamptz,
+  add column if not exists revoked_by     text,
+  add column if not exists revoke_reason  text;
+
+alter table public.beta_applications drop constraint if exists beta_applications_status_check;
+alter table public.beta_applications add constraint beta_applications_status_check
+  check (status in ('pending','approved','rejected','registered','active','completed','expired','revoked'));
+alter table public.beta_applications drop constraint if exists beta_programme_days_check;
+alter table public.beta_applications add constraint beta_programme_days_check
+  check (programme_days is null or programme_days between 1 and 365);
+alter table public.beta_applications drop constraint if exists beta_revoke_reason_check;
+alter table public.beta_applications add constraint beta_revoke_reason_check
+  check (revoke_reason is null or char_length(revoke_reason) <= 500);
+
+create index if not exists beta_applications_active_expires
+  on public.beta_applications (expires_at) where status = 'active';
+
+-- Programmes can now be longer than 30 days (set by the admin, or extended).
+alter table public.beta_activity_events drop constraint if exists beta_activity_events_day_number_check;
+alter table public.beta_activity_events add constraint beta_activity_events_day_number_check
+  check (day_number between 1 and 365);
+alter table public.beta_daily_progress drop constraint if exists beta_daily_progress_day_number_check;
+alter table public.beta_daily_progress add constraint beta_daily_progress_day_number_check
+  check (day_number between 1 and 365);
+
+-- Internal notes on feedback: admins only, never shown to creators.
+alter table public.beta_feedback
+  add column if not exists internal_notes jsonb not null default '[]'::jsonb;
+
+-- Only the server reads or writes beta data. Row Level Security is on with no
+-- policies, so the browser's anon and signed-in keys can't read any of it.
+alter table public.beta_applications    enable row level security;
+alter table public.beta_activity_events enable row level security;
+alter table public.beta_daily_progress  enable row level security;
+alter table public.beta_feedback        enable row level security;
+alter table public.beta_settings        enable row level security;
+revoke all on public.beta_applications    from anon, authenticated;
+revoke all on public.beta_activity_events from anon, authenticated;
+revoke all on public.beta_daily_progress  from anon, authenticated;
+revoke all on public.beta_feedback        from anon, authenticated;
+revoke all on public.beta_settings        from anon, authenticated;
+update storage.buckets set public = false where id = 'beta-feedback';

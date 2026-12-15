@@ -17,7 +17,19 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const NICHES = ["News", "Sports", "Finance", "Business", "Technology", "AI", "Education", "Health", "Entertainment", "Politics", "Science", "Gaming", "History", "Other"];
 const CONTENT_TYPES = ["Short-form video", "Long-form video", "Carousels and images", "Live streams", "Podcasts", "A mix of formats"];
 const POSTING_FREQUENCIES = ["Several times a day", "Daily", "A few times a week", "Weekly", "A few times a month"];
-const STATUSES = ["pending", "approved", "rejected", "registered", "active"];
+const STATUSES = ["pending", "approved", "rejected", "registered", "active", "completed", "expired", "revoked"];
+// Statuses that mean the creator has (or had) an account in the programme.
+const PARTICIPANT_STATUSES = ["registered", "active", "completed", "expired", "revoked"];
+// The programme is over for these: their account, content and feedback are
+// kept, but beta-only features (tracking, new feedback, community) stop.
+const ENDED_STATUSES = ["completed", "expired", "revoked"];
+
+// Programme settings an admin can change (stored in beta_settings).
+const SETTINGS_TABLE = "beta_settings";
+const PROGRAMME_DEFAULTS = { programmeDays: BETA_DAYS, completionPercent: 50 };
+const PROGRAMME_LIMITS = { programmeDays: [7, 90], completionPercent: [10, 100] };
+const MAX_TOTAL_DAYS = 365; // matches the day_number check in the database
+const MAX_EXTEND_DAYS = 60;
 
 // Which review decisions an admin can make from each status. Registered and
 // active creators are past review, so they can't be flipped back here.
@@ -27,10 +39,13 @@ const ADMIN_TRANSITIONS = {
   rejected: ["pending", "approved"],
   registered: [],
   active: [],
+  completed: [],
+  expired: [],
+  revoked: [],
 };
 
 // Columns an admin screen may see. invite_code_hash is never sent anywhere.
-const ADMIN_COLUMNS = "id,created_at,updated_at,full_name,email,country,tiktok_username,other_social,niche,niche_other,content_type,posting_frequency,motivation,status,reviewed_at,reviewed_by,notes,invite_code_hint,invite_created_at,invite_expires_at,invite_email_status,invite_email_sent_at,invite_email_last_attempt_at,invite_email_attempts,invite_email_error,invite_email_provider,user_id,registered_at,activated_at,expires_at";
+const ADMIN_COLUMNS = "id,created_at,updated_at,full_name,email,country,tiktok_username,other_social,niche,niche_other,content_type,posting_frequency,motivation,status,reviewed_at,reviewed_by,notes,invite_code_hint,invite_created_at,invite_expires_at,invite_email_status,invite_email_sent_at,invite_email_last_attempt_at,invite_email_attempts,invite_email_error,invite_email_provider,user_id,registered_at,activated_at,expires_at,programme_days,extended_days,completed_at,revoked_at,revoked_by,revoke_reason";
 
 // Invitation email delivery states (invite_email_status).
 const EMAIL_STATUSES = ["sending", "sent", "failed", "not_configured"];
@@ -115,18 +130,39 @@ function hashInviteCode(code) {
 }
 
 // ── Beta window ─────────────────────────────────────────────────────────────
-// What the creator (and the admin list) sees about the 30 days.
+// How many days this creator's programme lasts, extensions included. Taken
+// from the window itself once it has started, so an extension simply moves
+// expires_at and every count follows.
+function totalDays(row) {
+  if (row && row.activated_at && row.expires_at) {
+    const n = Math.round((Date.parse(row.expires_at) - Date.parse(row.activated_at)) / DAY_MS);
+    if (n >= 1) return Math.min(MAX_TOTAL_DAYS, n);
+  }
+  const p = Number(row && row.programme_days);
+  return Number.isInteger(p) && p >= 1 ? p : BETA_DAYS;
+}
+
+// Whether the creator can still use beta-only features right now.
+function isLive(row, nowMs) {
+  if (!row || row.status !== "active" || !row.expires_at) return false;
+  return Date.parse(row.expires_at) > (nowMs == null ? Date.now() : nowMs);
+}
+
+// What the creator (and the admin list) sees about their programme window.
 function betaSummary(row, nowMs) {
   if (!row) return null;
   const now = nowMs == null ? Date.now() : nowMs;
   let betaStatus = row.status;
   let remainingDays = null;
+  const days = totalDays(row);
   if (row.status === "active" && row.expires_at) {
     const left = new Date(row.expires_at).getTime() - now;
     remainingDays = Math.max(0, Math.ceil(left / DAY_MS));
     if (left <= 0) betaStatus = "expired";
   } else if (row.status === "registered") {
-    remainingDays = BETA_DAYS; // not started yet
+    remainingDays = days; // not started yet
+  } else if (ENDED_STATUSES.includes(row.status)) {
+    remainingDays = 0;
   }
   return {
     applicationId: row.id,
@@ -134,15 +170,72 @@ function betaSummary(row, nowMs) {
     betaStatus,
     activatedAt: row.activated_at || null,
     expiresAt: row.expires_at || null,
+    completedAt: row.completed_at || null,
+    revokedAt: row.revoked_at || null,
     remainingDays,
-    betaDays: BETA_DAYS,
+    betaDays: days,
+    ended: ENDED_STATUSES.includes(betaStatus),
   };
+}
+
+// ── Programme settings ─────────────────────────────────────────────────────
+function clampInt(v, [lo, hi]) {
+  const n = Number(v);
+  return Number.isInteger(n) && n >= lo && n <= hi ? n : null;
+}
+async function readProgrammeSettings(db) {
+  const out = { ...PROGRAMME_DEFAULTS };
+  if (!db) return out;
+  try {
+    const { data } = await db.from(SETTINGS_TABLE).select("key,value").in("key", ["programme_days", "completion_percent"]);
+    for (const r of data || []) {
+      if (r.key === "programme_days") { const n = clampInt(Number(r.value), PROGRAMME_LIMITS.programmeDays); if (n) out.programmeDays = n; }
+      if (r.key === "completion_percent") { const n = clampInt(Number(r.value), PROGRAMME_LIMITS.completionPercent); if (n) out.completionPercent = n; }
+    }
+  } catch (_) { /* defaults */ }
+  return out;
+}
+// Days a creator must complete for their programme to count as completed
+// rather than expired.
+function completionTarget(days, percent) {
+  return Math.max(1, Math.ceil((days * percent) / 100));
+}
+
+// Closes one creator's programme once their window has passed: marks it
+// completed (enough testing days done) or expired, and keeps everything else.
+// Conditional on the row still being active, so it is safe to run from many
+// requests at once. Returns the row as it now is.
+async function finalizeIfEnded(db, row, nowMs, settings) {
+  if (!row || row.status !== "active" || !row.expires_at) return row;
+  const t = nowMs == null ? Date.now() : nowMs;
+  if (Date.parse(row.expires_at) > t) return row;
+  const st = settings || await readProgrammeSettings(db);
+  const { data: done } = await db.from("beta_daily_progress").select("day_number").eq("application_id", row.id).limit(MAX_TOTAL_DAYS + 5);
+  const completed = (done || []).length >= completionTarget(totalDays(row), st.completionPercent);
+  const { data } = await db.from(TABLE).update({ status: completed ? "completed" : "expired", completed_at: new Date(t).toISOString() })
+    .eq("id", row.id).eq("status", "active").select("*");
+  if (data && data[0]) return data[0];
+  const { data: again } = await db.from(TABLE).select("*").eq("id", row.id).maybeSingle();
+  return again || row;
+}
+
+// Closes every programme whose window has passed. Cheap when nothing is due.
+async function sweepEnded(db, nowMs) {
+  const t = nowMs == null ? Date.now() : nowMs;
+  const { data, error } = await db.from(TABLE).select("*").eq("status", "active").limit(5000);
+  if (error || !data) return 0;
+  const due = data.filter((r) => r.expires_at && Date.parse(r.expires_at) <= t);
+  if (!due.length) return 0;
+  const st = await readProgrammeSettings(db);
+  let n = 0;
+  for (const r of due) { const out = await finalizeIfEnded(db, r, t, st); if (out && out.status !== "active") n++; }
+  return n;
 }
 
 function adminView(row, nowMs) {
   if (!row) return null;
   const { invite_code_hash, ...rest } = row;
-  return { ...rest, notes: Array.isArray(row.notes) ? row.notes : [], beta: betaSummary(row, nowMs), allowedTransitions: ADMIN_TRANSITIONS[row.status] || [] };
+  return { ...rest, notes: Array.isArray(row.notes) ? row.notes : [], beta: betaSummary(row, nowMs), allowedTransitions: ADMIN_TRANSITIONS[row.status] || [], canExtend: !!row.activated_at && row.status !== "registered", canRevoke: ["registered", "active", "completed", "expired"].includes(row.status), canRestore: row.status === "revoked" };
 }
 
 function isDuplicateError(error) {
@@ -258,7 +351,7 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
       e.fields = errors;
       throw e;
     }
-    const { data: open, error: openErr } = await db.from(TABLE).select("id,status").eq("email", value.email).in("status", ["pending", "approved", "registered", "active"]).limit(1);
+    const { data: open, error: openErr } = await db.from(TABLE).select("id,status").eq("email", value.email).in("status", ["pending", "approved", "registered", "active", "completed", "expired", "revoked"]).limit(1);
     if (openErr) throw new BetaError(500, "Couldn't save your application. Please try again.", "DB_ERROR");
     if (open && open.length) throw new BetaError(409, "We already have an application for this email. We'll be in touch once it's reviewed.", "DUPLICATE");
     const { data, error } = await db.from(TABLE).insert({ ...value, status: "pending" }).select("id,created_at,status").single();
@@ -272,7 +365,10 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
   // Admin: list, newest first. Filtering by text happens here rather than in
   // SQL so no user input is ever spliced into a query filter.
   async function listApplications({ status, q } = {}) {
-    let query = db.from(TABLE).select(ADMIN_COLUMNS);
+    await sweepEnded(db, now());
+    // "*" rather than a column list, so the list keeps working whether or not
+    // the latest database update has been run. adminView drops the code hash.
+    let query = db.from(TABLE).select("*");
     if (status && STATUSES.includes(status)) query = query.eq("status", status);
     const { data, error } = await query.order("created_at", { ascending: false }).limit(1000);
     if (error) throw new BetaError(500, "Couldn't load applications.", "DB_ERROR");
@@ -428,7 +524,16 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
     if (row.status === "active") return betaSummary(row, now());
     if (row.status !== "registered") throw new BetaError(409, "This beta place can't be activated.", "BAD_STATUS");
     const t = now();
-    const updated = await updateIf(row.id, "registered", { status: "active", activated_at: iso(t), expires_at: iso(t + BETA_DAYS * DAY_MS) });
+    const days = (await readProgrammeSettings(db)).programmeDays;
+    const patch = { status: "active", programme_days: days, activated_at: iso(t), expires_at: iso(t + days * DAY_MS) };
+    let updated;
+    try { updated = await updateIf(row.id, "registered", patch); }
+    catch (e) {
+      // Before the admin-workspace database update is run there is no
+      // programme_days column; the window itself still records the length.
+      const { programme_days, ...rest } = patch;
+      updated = await updateIf(row.id, "registered", rest);
+    }
     if (!updated) {
       const again = await getByUser(userId);
       if (again && again.status === "active") return betaSummary(again, now());
@@ -438,10 +543,128 @@ function createBetaService({ db, authDb, now = () => Date.now(), mailer = null, 
   }
 
   async function statusForUser(userId) {
-    return betaSummary(await getByUser(userId), now());
+    const row = await getByUser(userId);
+    return betaSummary(await finalizeIfEnded(db, row, now()), now());
   }
 
-  return { submitApplication, listApplications, getApplication, setStatus, regenerateInvite, emailStatus, addNote, validateInvite, register, activate, statusForUser };
+  function withNote(row, text, adminLabel) {
+    return [...(Array.isArray(row.notes) ? row.notes : []), { at: iso(now()), by: adminLabel || "admin", text }];
+  }
+
+  // Admin: give a creator more days. Works during the programme, after it has
+  // ended (completed or expired) and after access was revoked; the creator is
+  // active again until the new end date. Nothing is deleted or reset.
+  async function extendAccess(id, days, adminLabel) {
+    const n = clampInt(Number(days), [1, MAX_EXTEND_DAYS]);
+    if (!n) throw new BetaError(400, `Choose between 1 and ${MAX_EXTEND_DAYS} days.`, "VALIDATION");
+    const row = await getById(id);
+    if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
+    if (!row.activated_at || !["active", "completed", "expired", "revoked"].includes(row.status)) {
+      throw new BetaError(409, "Only creators who have started their programme can be extended.", "BAD_STATUS");
+    }
+    const t = now();
+    const from = Math.max(Date.parse(row.expires_at) || t, t);
+    const end = from + n * DAY_MS;
+    if ((end - Date.parse(row.activated_at)) / DAY_MS > MAX_TOTAL_DAYS) throw new BetaError(400, `A programme can last at most ${MAX_TOTAL_DAYS} days in total.`, "VALIDATION");
+    const updated = await updateIf(id, row.status, {
+      status: "active", expires_at: iso(end), extended_days: (Number(row.extended_days) || 0) + n,
+      completed_at: null, revoked_at: null, revoked_by: null, revoke_reason: null,
+      notes: withNote(row, `Extended beta access by ${n} day${n === 1 ? "" : "s"}, to ${iso(end).slice(0, 10)}.`, adminLabel),
+    });
+    if (!updated) throw new BetaError(409, "Someone else changed this creator. Refresh and try again.", "STALE");
+    return adminView(updated, now());
+  }
+
+  // Admin: end a creator's beta access now. Their account, content and
+  // feedback stay; only beta-only features stop.
+  async function revokeAccess(id, reason, adminLabel) {
+    const row = await getById(id);
+    if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
+    if (!["registered", "active", "completed", "expired"].includes(row.status)) throw new BetaError(409, "Only creators with a beta account can have access revoked.", "BAD_STATUS");
+    const why = cleanMultiline(reason, 500) || null;
+    const updated = await updateIf(id, row.status, {
+      status: "revoked", revoked_at: iso(now()), revoked_by: adminLabel || "admin", revoke_reason: why,
+      notes: withNote(row, `Revoked beta access${why ? `: ${why}` : "."}`, adminLabel),
+    });
+    if (!updated) throw new BetaError(409, "Someone else changed this creator. Refresh and try again.", "STALE");
+    return adminView(updated, now());
+  }
+
+  // Admin: undo a revoke. A creator who never started goes back to
+  // registered; one whose window is still open goes back to active. If their
+  // window has already passed, extend them instead.
+  async function restoreAccess(id, adminLabel) {
+    const row = await getById(id);
+    if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
+    if (row.status !== "revoked") throw new BetaError(409, "Only revoked creators can be restored.", "BAD_STATUS");
+    let next;
+    if (!row.activated_at) next = "registered";
+    else if (row.expires_at && Date.parse(row.expires_at) > now()) next = "active";
+    else throw new BetaError(409, "This creator's programme dates have passed. Use Extend access to give them more days.", "WINDOW_PASSED");
+    const updated = await updateIf(id, "revoked", {
+      status: next, revoked_at: null, revoked_by: null, revoke_reason: null,
+      notes: withNote(row, "Restored beta access.", adminLabel),
+    });
+    if (!updated) throw new BetaError(409, "Someone else changed this creator. Refresh and try again.", "STALE");
+    return adminView(updated, now());
+  }
+
+  // Admin: every invitation code, outstanding and used. Codes themselves are
+  // never stored, so this shows the last four characters only.
+  async function listInviteCodes() {
+    const { data, error } = await db.from(TABLE).select("id,full_name,email,status,invite_code_hint,invite_created_at,invite_expires_at,invite_email_status,invite_email_sent_at,registered_at,reviewed_at").in("status", ["approved", "registered", "active", "completed", "expired", "revoked"]).order("reviewed_at", { ascending: false }).limit(2000);
+    if (error) throw new BetaError(500, "Couldn't load invitation codes.", "DB_ERROR");
+    const t = now();
+    return (data || []).map((r) => {
+      let state;
+      if (r.status !== "approved") state = "used";
+      else if (!r.invite_code_hint) state = "none";
+      else if (r.invite_expires_at && Date.parse(r.invite_expires_at) <= t) state = "expired";
+      else state = "valid";
+      return { applicationId: r.id, name: r.full_name, email: r.email, status: r.status, state, hint: r.invite_code_hint || null, createdAt: r.invite_created_at || null, expiresAt: r.invite_expires_at || null, emailStatus: r.invite_email_status || null, usedAt: r.registered_at || null };
+    });
+  }
+
+  // Admin: cancel an outstanding code without issuing a new one.
+  async function revokeInvite(id, adminLabel) {
+    const row = await getById(id);
+    if (!row) throw new BetaError(404, "Application not found.", "NOT_FOUND");
+    if (row.status !== "approved" || !row.invite_code_hint) throw new BetaError(409, "There's no outstanding code to cancel.", "BAD_STATUS");
+    const updated = await updateIf(id, "approved", {
+      invite_code_hash: null, invite_code_hint: null, invite_created_at: null, invite_expires_at: null, ...EMAIL_RESET,
+      notes: withNote(row, `Cancelled invitation code ending ${row.invite_code_hint}.`, adminLabel),
+    });
+    if (!updated) throw new BetaError(409, "Someone else changed this application. Refresh and try again.", "STALE");
+    return adminView(updated, now());
+  }
+
+  async function programmeSettings() {
+    return { ...(await readProgrammeSettings(db)), defaults: PROGRAMME_DEFAULTS, limits: PROGRAMME_LIMITS };
+  }
+  async function saveProgrammeSettings(body, adminLabel) {
+    const b = body || {};
+    const errors = {};
+    const rows = [];
+    const t = iso(now());
+    if (b.programmeDays !== undefined) {
+      const n = clampInt(Number(b.programmeDays), PROGRAMME_LIMITS.programmeDays);
+      if (!n) errors.programmeDays = `Choose between ${PROGRAMME_LIMITS.programmeDays[0]} and ${PROGRAMME_LIMITS.programmeDays[1]} days.`;
+      else rows.push({ key: "programme_days", value: String(n), updated_at: t, updated_by: adminLabel || "admin" });
+    }
+    if (b.completionPercent !== undefined) {
+      const n = clampInt(Number(b.completionPercent), PROGRAMME_LIMITS.completionPercent);
+      if (!n) errors.completionPercent = `Choose between ${PROGRAMME_LIMITS.completionPercent[0]}% and ${PROGRAMME_LIMITS.completionPercent[1]}%.`;
+      else rows.push({ key: "completion_percent", value: String(n), updated_at: t, updated_by: adminLabel || "admin" });
+    }
+    if (Object.keys(errors).length) { const e = new BetaError(400, "Please check the highlighted fields.", "VALIDATION"); e.fields = errors; throw e; }
+    if (rows.length) {
+      const { error } = await db.from(SETTINGS_TABLE).upsert(rows, { onConflict: "key" });
+      if (error) throw new BetaError(500, "Couldn't save the programme settings.", "DB_ERROR");
+    }
+    return programmeSettings();
+  }
+
+  return { submitApplication, listApplications, getApplication, setStatus, regenerateInvite, emailStatus, addNote, validateInvite, register, activate, statusForUser, extendAccess, revokeAccess, restoreAccess, listInviteCodes, revokeInvite, programmeSettings, saveProgrammeSettings, sweep: () => sweepEnded(db, now()) };
 }
 
 module.exports = {
@@ -453,6 +676,17 @@ module.exports = {
   normalizeInviteCode,
   hashInviteCode,
   betaSummary,
+  totalDays,
+  isLive,
+  readProgrammeSettings,
+  completionTarget,
+  finalizeIfEnded,
+  sweepEnded,
+  PARTICIPANT_STATUSES,
+  ENDED_STATUSES,
+  PROGRAMME_DEFAULTS,
+  PROGRAMME_LIMITS,
+  MAX_EXTEND_DAYS,
   BetaError,
   NICHES,
   CONTENT_TYPES,

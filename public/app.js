@@ -8,6 +8,12 @@ function profileBetaCard(){
   if(b.status === "registered"){
     return `<div class="pf-beta"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Ready to start</div><div class="pf-beta-s">Your ${b.betaDays||30} days start when you begin.</div>${open}</div>`;
   }
+  const days = b.betaDays||30;
+  if(b.status === "completed" || b.status === "expired" || b.status === "revoked"){
+    const title = b.status === "completed" ? "Beta complete" : b.status === "revoked" ? "Beta access ended" : "Your beta has ended";
+    const when = b.completedAt || b.revokedAt || b.expiresAt;
+    return `<div class="pf-beta ended"><div class="pf-beta-k">${days}-Day Creator Beta</div><div class="pf-beta-t">${title}</div><div class="pf-beta-s">${when ? "Ended " + esc(new Date(when).toLocaleDateString()) + ". " : ""}Your account and content are kept. Thanks for testing CreatorPulse.</div>${open}</div>`;
+  }
   if(b.status !== "active") return "";
   if(b.betaStatus === "expired"){
     return `<div class="pf-beta ended"><div class="pf-beta-k">30-Day Creator Beta</div><div class="pf-beta-t">Your beta has ended</div><div class="pf-beta-s">Ended ${esc(new Date(b.expiresAt).toLocaleDateString())}. Thanks for testing CreatorPulse.</div>${open}</div>`;

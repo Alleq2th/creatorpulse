@@ -1472,7 +1472,9 @@ async function loadBetaStatus(){
     S.beta = (d && d.beta) || null;
     // Beta creators open on their Beta dashboard, once per app launch, as
     // long as they haven't already moved somewhere else.
-    if(S.beta && !S.__betaLanded && S.tab === 'home' && S.mode === 'app' && S.beta.betaStatus !== 'rejected'){
+    // Ended programmes (completed, expired, revoked) don't take over the
+    // home screen; the dashboard stays reachable from Profile.
+    if(S.beta && !S.__betaLanded && S.tab === 'home' && S.mode === 'app' && (S.beta.betaStatus === 'active' || S.beta.betaStatus === 'registered')){
       S.__betaLanded = true;
       window.setTab('beta');
       return;

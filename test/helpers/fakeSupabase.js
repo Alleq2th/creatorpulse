@@ -27,7 +27,7 @@ function createFakeSupabase() {
       if (row.user_id && r.user_id === row.user_id) return "user_id";
       if (OPEN.includes(row.status) && OPEN.includes(r.status) && String(r.email).toLowerCase() === String(row.email).toLowerCase()) return "open_email";
     }
-    if (!["pending", "approved", "rejected", "registered", "active"].includes(row.status)) return "status_check";
+    if (!["pending", "approved", "rejected", "registered", "active", "completed", "expired", "revoked"].includes(row.status)) return "status_check";
     return null;
   }
   const dupErr = (what) => ({ code: "23505", message: `duplicate key value violates unique constraint (${what})` });

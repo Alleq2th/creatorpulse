@@ -14,7 +14,7 @@
 // A testing day is completed ONLY by a successful generation from the
 // existing content engine. Logins and sessions are counted, never completed.
 const crypto = require("crypto");
-const { BETA_DAYS } = require("./betaProgramme");
+const { totalDays, isLive, finalizeIfEnded, PARTICIPANT_STATUSES, ENDED_STATUSES } = require("./betaProgramme");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const APPS = "beta_applications";
@@ -81,16 +81,51 @@ function tag(v, max) {
   return clean(String(v == null ? "" : v), max || 60).replace(/[^\p{L}\p{N} +&()._:/-]/gu, "").trim() || null;
 }
 
-// Which programme day a moment falls on: 1..30, or null outside the window.
+// Which programme day a moment falls on: 1..length of the programme, or null
+// outside the window.
 function dayNumberAt(row, t) {
   if (!row || !row.activated_at || !row.expires_at) return null;
   const start = Date.parse(row.activated_at);
   const end = Date.parse(row.expires_at);
   if (!(t >= start) || !(t < end)) return null;
   const n = Math.floor((t - start) / DAY_MS) + 1;
-  return n >= 1 && n <= BETA_DAYS ? n : null;
+  return n >= 1 && n <= totalDays(row) ? n : null;
 }
 function isoDate(ms) { return new Date(ms).toISOString().slice(0, 10); }
+
+// Where a creator is in their programme, and the state of every day:
+// completed, missed, today or upcoming. Shared by the creator's dashboard and
+// the admin's view of that creator, so both always agree.
+function programmeTimeline(row, completedDays, t) {
+  const days = totalDays(row);
+  const completed = completedDays instanceof Set ? completedDays : new Set(completedDays || []);
+  const started = !!row.activated_at && row.status !== "registered";
+  const revoked = row.status === "revoked";
+  const windowOver = started && (!!row.expires_at && Date.parse(row.expires_at) <= t);
+  const ended = started && (windowOver || ENDED_STATUSES.includes(row.status));
+  let currentDay = null;
+  if (started) currentDay = windowOver ? days : (dayNumberAt(row, t) || (revoked ? Math.min(days, Math.floor((t - Date.parse(row.activated_at)) / DAY_MS) + 1) : null));
+  const calendar = [];
+  for (let n = 1; n <= days; n++) {
+    let state = "upcoming";
+    if (completed.has(n)) state = "completed";
+    else if (started && currentDay && n < currentDay) state = "missed";
+    else if (started && !ended && n === currentDay) state = "today";
+    else if (windowOver) state = "missed";
+    calendar.push({ day: n, state, date: started ? isoDate(Date.parse(row.activated_at) + (n - 1) * DAY_MS) : null });
+  }
+  let status = "not_started";
+  if (revoked) status = "revoked";
+  else if (ended) status = "ended";
+  else if (started) status = "active";
+  const outcome = row.status === "completed" ? "completed" : row.status === "expired" ? "expired" : revoked ? "revoked" : null;
+  const daysCompleted = [...completed].filter((n) => n >= 1 && n <= days).length;
+  return {
+    status, outcome, started, ended, days, currentDay, calendar, daysCompleted,
+    daysRemaining: !started ? days : ended ? 0 : Math.max(0, Math.ceil((Date.parse(row.expires_at) - t) / DAY_MS)),
+    todayCompleted: !!(currentDay && !ended && completed.has(currentDay)),
+  };
+}
 
 function validWhatsAppUrl(v) {
   const s = clean(v, 300);
@@ -109,6 +144,31 @@ function parseDataUrl(s) {
   return { type: m[1].toLowerCase(), buf: Buffer.from(m[2].replace(/\s+/g, ""), "base64") };
 }
 
+// Counts, favourite tools/templates/platforms and per-day totals from a list
+// of activity events.
+function aggregate(events) {
+  const counts = { logins: 0, sessions: 0, generations: 0 };
+  const tools = {}, templates = {}, platforms = {}, formats = {};
+  const perDay = {};
+  for (const e of events || []) {
+    if (e.event_type === "login") counts.logins++;
+    else if (e.event_type === "session") counts.sessions++;
+    else if (e.event_type === "generation") {
+      counts.generations++;
+      if (e.tool) tools[e.tool] = (tools[e.tool] || 0) + 1;
+      if (e.template) templates[e.template] = (templates[e.template] || 0) + 1;
+      if (e.platform) platforms[e.platform] = (platforms[e.platform] || 0) + 1;
+      if (e.format) formats[e.format] = (formats[e.format] || 0) + 1;
+    }
+    if (e.day_number) {
+      const d = perDay[e.day_number] || (perDay[e.day_number] = { day: e.day_number, date: e.activity_date, logins: 0, sessions: 0, generations: 0 });
+      d[e.event_type === "login" ? "logins" : e.event_type === "session" ? "sessions" : "generations"]++;
+    }
+  }
+  const top = (o, n) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, n || 6).map(([name, count]) => ({ name, count }));
+  return { counts, perDay, top: { tools: top(tools), templates: top(templates), platforms: top(platforms), formats: top(formats) } };
+}
+
 function categoryLabel(id) { const c = FEEDBACK_CATEGORIES.find((x) => x.id === id); return c ? c.label : id; }
 function statusLabel(id) { const s = FEEDBACK_STATUSES.find((x) => x.id === id); return s ? s.label : id; }
 
@@ -116,16 +176,27 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
   if (!db) throw new Error("createBetaDashboardService needs a Supabase client");
   const iso = (ms) => new Date(ms).toISOString();
 
+  // The creator's beta application, closing it first if their window has
+  // passed. Includes ended programmes (completed, expired, revoked) so they
+  // can still read their own history and feedback.
   async function participant(userId) {
     if (!userId) return null;
     const { data, error } = await db.from(APPS).select("*").eq("user_id", userId).maybeSingle();
     if (error) throw new DashError(500, "Couldn't load your beta status.", "DB_ERROR");
-    if (!data || !["registered", "active"].includes(data.status)) return null;
-    return data;
+    if (!data || !PARTICIPANT_STATUSES.includes(data.status)) return null;
+    return finalizeIfEnded(db, data, now());
   }
   async function requireParticipant(userId) {
     const row = await participant(userId);
     if (!row) throw new DashError(403, "This account isn't part of the 30-Day Creator Beta.", "NOT_BETA");
+    return row;
+  }
+  // Beta-only features (new feedback, the community) are for creators whose
+  // programme hasn't ended.
+  async function requireCurrentParticipant(userId) {
+    const row = await requireParticipant(userId);
+    if (row.status === "revoked") throw new DashError(403, "Your beta access has been revoked. Your account and content are still here.", "BETA_REVOKED");
+    if (!(row.status === "registered" || isLive(row, now()))) throw new DashError(403, "Your beta programme has ended. Your account, content and feedback are still here.", "BETA_ENDED");
     return row;
   }
 
@@ -181,55 +252,21 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
     const row = await requireParticipant(user.id);
     const t = now();
     const meta = user.user_metadata || {};
-    const started = row.status === "active" && !!row.activated_at;
-    const expired = started && Date.parse(row.expires_at) <= t;
-    const currentDay = started ? (expired ? BETA_DAYS : dayNumberAt(row, t)) : null;
 
     const [{ data: days, error: dErr }, { data: events, error: eErr }] = await Promise.all([
-      db.from(PROGRESS).select("day_number,activity_date,completed_at").eq("application_id", row.id).order("day_number", { ascending: true }).limit(100),
+      db.from(PROGRESS).select("day_number,activity_date,completed_at").eq("application_id", row.id).order("day_number", { ascending: true }).limit(400),
       db.from(EVENTS).select("event_type,created_at,activity_date,day_number,tool,template,platform,format").eq("application_id", row.id).order("created_at", { ascending: false }).limit(5000),
     ]);
     if (dErr || eErr) throw new DashError(500, "Couldn't load your beta activity.", "DB_ERROR");
 
-    const completed = new Set((days || []).map((d) => d.day_number));
-    const counts = { logins: 0, sessions: 0, generations: 0 };
-    const tools = {};
-    const templates = {};
-    const platforms = {};
-    const perDay = {};
-    for (const e of events || []) {
-      if (e.event_type === "login") counts.logins++;
-      else if (e.event_type === "session") counts.sessions++;
-      else if (e.event_type === "generation") {
-        counts.generations++;
-        if (e.tool) tools[e.tool] = (tools[e.tool] || 0) + 1;
-        if (e.template) templates[e.template] = (templates[e.template] || 0) + 1;
-        if (e.platform) platforms[e.platform] = (platforms[e.platform] || 0) + 1;
-      }
-      if (e.day_number) {
-        const d = perDay[e.day_number] || (perDay[e.day_number] = { day: e.day_number, date: e.activity_date, logins: 0, sessions: 0, generations: 0 });
-        d[e.event_type === "login" ? "logins" : e.event_type === "session" ? "sessions" : "generations"]++;
-      }
-    }
-    const top = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([name, count]) => ({ name, count }));
-
-    const calendar = [];
-    for (let n = 1; n <= BETA_DAYS; n++) {
-      let state = "upcoming";
-      if (completed.has(n)) state = "completed";
-      else if (started && currentDay && n < currentDay) state = "missed";
-      else if (started && !expired && n === currentDay) state = "today";
-      else if (expired) state = "missed";
-      calendar.push({ day: n, state, date: started ? isoDate(Date.parse(row.activated_at) + (n - 1) * DAY_MS) : null });
-    }
+    const tl = programmeTimeline(row, (days || []).map((d) => d.day_number), t);
+    const agg = aggregate(events);
     const recent = [];
-    if (started && currentDay) {
-      for (let n = Math.max(1, currentDay - 6); n <= currentDay; n++) {
-        recent.push(perDay[n] || { day: n, date: isoDate(Date.parse(row.activated_at) + (n - 1) * DAY_MS), logins: 0, sessions: 0, generations: 0 });
+    if (tl.started && tl.currentDay) {
+      for (let n = Math.max(1, tl.currentDay - 6); n <= tl.currentDay; n++) {
+        recent.push(agg.perDay[n] || { day: n, date: isoDate(Date.parse(row.activated_at) + (n - 1) * DAY_MS), logins: 0, sessions: 0, generations: 0 });
       }
     }
-    const daysCompleted = completed.size;
-    const remainingDays = !started ? BETA_DAYS : Math.max(0, Math.ceil((Date.parse(row.expires_at) - t) / DAY_MS));
 
     return {
       creator: {
@@ -241,23 +278,27 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
         niche: row.niche === "Other" && row.niche_other ? row.niche_other : row.niche,
       },
       programme: {
-        status: !started ? "not_started" : expired ? "ended" : "active",
-        betaDays: BETA_DAYS,
+        status: tl.status,
+        outcome: tl.outcome,
+        betaDays: tl.days,
         startDate: row.activated_at || null,
         endDate: row.expires_at || null,
-        currentDay,
-        daysCompleted,
-        daysRemaining: remainingDays,
-        todayCompleted: !!(currentDay && !expired && completed.has(currentDay)),
-        progressPercent: Math.round((daysCompleted / BETA_DAYS) * 100),
-        elapsedPercent: started ? Math.min(100, Math.round(((expired ? BETA_DAYS : currentDay) / BETA_DAYS) * 100)) : 0,
+        currentDay: tl.currentDay,
+        daysCompleted: tl.daysCompleted,
+        daysRemaining: tl.daysRemaining,
+        todayCompleted: tl.todayCompleted,
+        progressPercent: Math.round((tl.daysCompleted / tl.days) * 100),
+        elapsedPercent: tl.started ? Math.min(100, Math.round(((tl.currentDay || 0) / tl.days) * 100)) : 0,
+        canSubmitFeedback: row.status === "registered" || isLive(row, t),
       },
-      calendar,
+      calendar: tl.calendar,
       activity: {
-        ...counts,
-        tools: top(tools),
-        templates: top(templates),
-        platforms: top(platforms),
+        logins: agg.counts.logins,
+        sessions: agg.counts.sessions,
+        generations: agg.counts.generations,
+        tools: agg.top.tools,
+        templates: agg.top.templates,
+        platforms: agg.top.platforms,
         recent,
       },
     };
@@ -331,7 +372,7 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
   }
 
   async function submitFeedback(userId, body) {
-    const row = await requireParticipant(userId);
+    const row = await requireCurrentParticipant(userId);
     const { value, files, errors } = validateFeedback(body);
     if (errors) { const e = new DashError(400, "Please check the highlighted fields.", "VALIDATION"); e.fields = errors; throw e; }
     const t = now();
@@ -379,7 +420,7 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
     };
   }
   async function creatorCommunity(userId) {
-    await requireParticipant(userId);
+    await requireCurrentParticipant(userId);
     return community();
   }
   async function adminSettings() {
@@ -415,10 +456,11 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
   }
 
   // ── Admin: feedback and activity ───────────────────────────────────────
-  async function adminListFeedback({ status, category } = {}) {
+  async function adminListFeedback({ status, category, applicationId } = {}) {
     let q = db.from(FEEDBACK).select("*");
     if (status && FEEDBACK_STATUSES.some((s) => s.id === status)) q = q.eq("status", status);
     if (category && FEEDBACK_CATEGORIES.some((c) => c.id === category)) q = q.eq("category", category);
+    if (applicationId && /^[0-9a-f-]{36}$/i.test(String(applicationId))) q = q.eq("application_id", applicationId);
     const { data, error } = await q.order("created_at", { ascending: false }).limit(500);
     if (error) throw new DashError(500, "Couldn't load feedback.", "DB_ERROR");
     const rows = data || [];
@@ -433,7 +475,7 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
     for (const r of all || []) if (counts[r.status] != null) counts[r.status]++;
     const urls = await signAll(rows);
     return {
-      feedback: rows.map((r) => ({ ...feedbackView(r, urls), creator: people[r.application_id] ? { name: people[r.application_id].full_name, email: people[r.application_id].email, tiktok: people[r.application_id].tiktok_username } : null })),
+      feedback: rows.map((r) => ({ ...feedbackView(r, urls), applicationId: r.application_id, internalNotes: Array.isArray(r.internal_notes) ? r.internal_notes : [], updatedBy: r.updated_by || null, creator: people[r.application_id] ? { name: people[r.application_id].full_name, email: people[r.application_id].email, tiktok: people[r.application_id].tiktok_username } : null })),
       counts,
     };
   }
@@ -454,13 +496,28 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
     const urls = await signAll(data);
     return feedbackView(data[0], urls);
   }
+  // Internal notes on a feedback item. Admins only; creators never see them.
+  async function adminAddFeedbackNote(id, text, adminLabel) {
+    const note = cleanMultiline(text, 2000);
+    if (!note) throw new DashError(400, "Write a note first.", "VALIDATION");
+    const { data: cur, error: gErr } = await db.from(FEEDBACK).select("*").eq("id", id).maybeSingle();
+    if (gErr) throw new DashError(500, "Couldn't load the feedback.", "DB_ERROR");
+    if (!cur) throw new DashError(404, "Feedback not found.", "NOT_FOUND");
+    const notes = [...(Array.isArray(cur.internal_notes) ? cur.internal_notes : []), { at: iso(now()), by: adminLabel || "admin", text: note }];
+    const { data, error } = await db.from(FEEDBACK).update({ internal_notes: notes, updated_by: adminLabel || "admin" }).eq("id", id).select("*");
+    if (error) throw new DashError(500, "Couldn't save the note.", "DB_ERROR");
+    if (!data || !data[0]) throw new DashError(404, "Feedback not found.", "NOT_FOUND");
+    const urls = await signAll(data);
+    return { ...feedbackView(data[0], urls), applicationId: data[0].application_id, internalNotes: notes };
+  }
+
   async function adminActivity(applicationId) {
     const { data: row, error } = await db.from(APPS).select("*").eq("id", applicationId).maybeSingle();
     if (error) throw new DashError(500, "Couldn't load the application.", "DB_ERROR");
     if (!row) throw new DashError(404, "Application not found.", "NOT_FOUND");
     if (!row.user_id) return { started: false, daysCompleted: 0, logins: 0, sessions: 0, generations: 0, lastActiveAt: null };
     const [{ data: days }, { data: events }] = await Promise.all([
-      db.from(PROGRESS).select("day_number").eq("application_id", row.id).limit(100),
+      db.from(PROGRESS).select("day_number").eq("application_id", row.id).limit(400),
       db.from(EVENTS).select("event_type,created_at").eq("application_id", row.id).order("created_at", { ascending: false }).limit(5000),
     ]);
     const c = { logins: 0, sessions: 0, generations: 0 };
@@ -468,7 +525,8 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
     const t = now();
     return {
       started: row.status === "active",
-      currentDay: row.status === "active" ? (Date.parse(row.expires_at) <= t ? BETA_DAYS : dayNumberAt(row, t)) : null,
+      currentDay: row.status === "active" ? (Date.parse(row.expires_at) <= t ? totalDays(row) : dayNumberAt(row, t)) : null,
+      totalDays: totalDays(row),
       daysCompleted: (days || []).length,
       ...c,
       lastActiveAt: events && events[0] ? events[0].created_at : null,
@@ -479,7 +537,7 @@ function createBetaDashboardService({ db, now = () => Date.now() }) {
     participant, recordEvent, dashboard,
     listFeedback, submitFeedback, validateFeedback,
     community, creatorCommunity, adminSettings, saveSettings,
-    adminListFeedback, adminUpdateFeedback, adminActivity,
+    adminListFeedback, adminUpdateFeedback, adminAddFeedbackNote, adminActivity, feedbackView, signAll,
   };
 }
 
@@ -487,6 +545,10 @@ module.exports = {
   createBetaDashboardService,
   DashError,
   dayNumberAt,
+  programmeTimeline,
+  aggregate,
+  categoryLabel,
+  statusLabel,
   validWhatsAppUrl,
   FEEDBACK_CATEGORIES,
   FEEDBACK_STATUSES,
